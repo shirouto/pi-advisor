@@ -1,4 +1,6 @@
+import { clearSessionActivationOverrides } from "../config/session-overrides.ts";
 import {
+  advisorActivationRef,
   advisorEffortRef,
   advisorFallbackModelRef,
   advisorRef,
@@ -18,11 +20,21 @@ import { activateAdvisor } from "./activation.ts";
 import { selectAdvisorModels } from "./model-picker.ts";
 import type { CommandRuntime } from "./types.ts";
 
+const MODEL_SETTINGS = [
+  "advisor",
+  "advisorEffort",
+  "advisorFallbackModel",
+  "executor",
+  "executorEffort",
+] as const;
+
 export const registerModelCommands = (runtime: CommandRuntime) => {
   runtime.pi.registerCommand("advisor", {
     description:
       "Enable the Executor/Advisor flow and switch to the configured or explicitly selected Executor model; accepts contextMaxChars=N",
-    handler: (args, ctx) => activateAdvisor(runtime, args, ctx),
+    handler: async (args, ctx) => {
+      await activateAdvisor(runtime, args, ctx);
+    },
   });
 
   runtime.pi.registerCommand("advisor-models", {
@@ -42,9 +54,7 @@ export const registerModelCommands = (runtime: CommandRuntime) => {
         advisor: persisted.advisor ? advisorRef : "",
         advisorEffort: advisorEffortRef,
         advisorFallbackModel: advisorFallbackModelRef,
-        executor:
-          runtime.pendingExecutorModelRef ??
-          (persisted.executor ? executorRef : ""),
+        executor: persisted.executor ? executorRef : "",
         executorEffort: executorEffortRef,
         selectAdvisor: true,
         selectExecutor: true,
@@ -60,12 +70,18 @@ export const registerModelCommands = (runtime: CommandRuntime) => {
       setExecutorEffortRef(selection.executorEffort);
       setAdvisorEffortRef(selection.advisorEffort);
 
+      const sessionScoped = advisorActivationRef === "session";
+
       const path = saveConfig(ctx, {
+        forceKeys: sessionScoped ? MODEL_SETTINGS : undefined,
         persistAdvisor: true,
         persistExecutor: true,
       });
 
-      runtime.pendingExecutorModelRef = undefined;
+      if (sessionScoped) {
+        clearSessionActivationOverrides(ctx, MODEL_SETTINGS);
+      }
+
       runtime.updateSameModelNotice(ctx);
       ctx.ui.notify(
         `${t("notify.modelsSaved.prefix", "Saved Executor + Advisor configurations to")} ${path}`,

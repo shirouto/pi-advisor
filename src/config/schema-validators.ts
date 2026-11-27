@@ -5,7 +5,9 @@ import {
   GATE_FAILURE_MODES,
   JEV_TRANSPORTS,
   MAX_CONTEXT_MAX_CHARS,
+  MAX_JEV_TIMEOUT_MS,
   MAX_SCOUT_TIMEOUT_MS,
+  TRACKED_FILE_HANDOFF_MODES,
 } from "./types.ts";
 import type { JevTransport } from "./types.ts";
 
@@ -57,6 +59,15 @@ export const isValidGateFailureMode = (
 ): value is (typeof GATE_FAILURE_MODES)[number] =>
   isString(value) && GATE_FAILURE_MODE_NAMES.has(value);
 
+const TRACKED_FILE_HANDOFF_MODE_NAMES = new Set<string>(
+  TRACKED_FILE_HANDOFF_MODES
+);
+
+export const isValidTrackedFileHandoffMode = (
+  value: unknown
+): value is (typeof TRACKED_FILE_HANDOFF_MODES)[number] =>
+  isString(value) && TRACKED_FILE_HANDOFF_MODE_NAMES.has(value);
+
 export const isValidToolResultMaxLines = (value: unknown): value is number =>
   isValidNonNegativeSafeInteger(value);
 
@@ -64,7 +75,10 @@ export const isValidToolResultMaxBytes = (value: unknown): value is number =>
   isValidNonNegativeSafeInteger(value);
 
 export const isValidJevTimeoutMs = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+  typeof value === "number" &&
+  Number.isSafeInteger(value) &&
+  value >= 1 &&
+  value <= MAX_JEV_TIMEOUT_MS;
 
 export const isValidScoutTimeoutMs = (value: unknown): value is number =>
   typeof value === "number" &&

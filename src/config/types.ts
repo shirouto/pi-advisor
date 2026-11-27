@@ -24,6 +24,7 @@ export const JEV_API_KEY_CLASSIFIER = "jev-api-key";
 export const DEFAULT_JEV_TIMEOUT_MS = 8000;
 export const DEFAULT_SCOUT_TIMEOUT_MS = 30_000;
 export const MAX_SCOUT_TIMEOUT_MS = 2_147_483_647;
+export const MAX_JEV_TIMEOUT_MS = 2_147_483_647;
 export const DEFAULT_JEV_DIGEST_MAX_CHARS = 4000;
 export const DEFAULT_JEV_PRICE_PER_MTOK = 0.042;
 export const DEFAULT_JEV_FILTER_SKIP_CONFIDENCE = 0.85;
@@ -68,8 +69,18 @@ export const GATE_FAILURE_MODES: GateFailureMode[] = [
   "warn-and-continue",
 ];
 
+export type TrackedFileHandoffMode = "advisor-named" | "executor";
+
+export const TRACKED_FILE_HANDOFF_MODES: TrackedFileHandoffMode[] = [
+  "advisor-named",
+  "executor",
+];
+
+export type AdvisorActivation = "persistent" | "session";
+
 export interface AdvisorConfig {
   advisor?: string;
+  advisorActivation?: AdvisorActivation;
   advisorFallbackModel?: string;
   advisorAgentsMdContext?: boolean;
   advisorAutoLoopGate?: boolean;
@@ -111,6 +122,7 @@ export interface AdvisorConfig {
   advisorToolResultMaxBytes?: number;
   advisorToolResultMaxLines?: number;
   advisorTrackedFileContent?: boolean;
+  advisorTrackedFileHandoff?: TrackedFileHandoffMode;
   advisorToolsEnabled?: boolean;
   advisorUntrackedContent?: boolean;
   alwaysOn?: boolean;

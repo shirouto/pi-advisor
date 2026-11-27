@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -17,6 +19,7 @@ import {
   setAdvisorEffortRef,
   setAdvisorRef,
   setAdvisorToolsEnabledRef,
+  setAdvisorTrackedFileHandoffRef,
   setExecutorEffortRef,
   setExecutorRef,
   setShowUsageFooterRef,
@@ -29,6 +32,7 @@ import {
   saveGlobalAdvisorConfigPatch,
   saveGlobalOutcomeLogging,
 } from "../src/config/storage.ts";
+import * as configStorageModule from "../src/config/storage.ts";
 import { savedConfig, withAgentDir } from "./helpers/config-fixture.ts";
 import { mockPi } from "./helpers/mock-pi.ts";
 
@@ -41,6 +45,12 @@ const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let agentDir = "";
 
 const configPath = () => join(agentDir, "advisor.json");
+const originalWriteFileSync = fs.writeFileSync;
+
+// SAFETY: saveConfig's atomic writer writes via a file descriptor.
+const atomicWriteDescriptor = (
+  target: Parameters<typeof fs.writeFileSync>[0] | number
+): number => target as number;
 
 const readSavedConfig = () =>
   // SAFETY: advisor.json is flat JSON written by saveConfig in these fixtures.
@@ -209,6 +219,20 @@ describe("Advisor config persistence", () => {
     expect(readSavedConfig().advisorLogFeedback).toBe(true);
   });
 
+  test("loads and persists the tracked file handoff mode", () => {
+    writeFileSync(configPath(), JSON.stringify({ alwaysOn: false }));
+    loadConfig(context);
+    expect(getAdvisorSettings().trackedFileHandoff).toBe("advisor-named");
+
+    setAdvisorTrackedFileHandoffRef("executor");
+    saveConfig(context);
+    expect(readSavedConfig().advisorTrackedFileHandoff).toBe("executor");
+
+    resetConfigCache();
+    loadConfig(context);
+    expect(getAdvisorSettings().trackedFileHandoff).toBe("executor");
+  });
+
   test("preserves external known and unknown edits during unrelated saves", () => {
     writeFileSync(
       configPath(),
@@ -239,6 +263,105 @@ describe("Advisor config persistence", () => {
     expect(saved.alwaysOn).toBe(true);
     expect(saved.externallyEdited).toBe("keep me");
     expect(saved.showUsageFooter).toBe(true);
+  });
+
+  test("keeps advisor.json intact when an atomic config write fails", () => {
+    writeFileSync(
+      configPath(),
+      JSON.stringify({ advisor: "openai-codex/advisor", simpleMode: false })
+    );
+    loadConfig(context);
+    setShowUsageFooterRef(true);
+    const before = readFileSync(configPath(), "utf-8");
+
+    const writeSpy = spyOn(fs, "writeFileSync").mockImplementation(
+      (...args) => {
+        fs.writeSync(
+          atomicWriteDescriptor(args[0]),
+          String(args[1]).slice(0, 12)
+        );
+        throw new Error("injected temp-file write failure");
+      }
+    );
+
+    try {
+      expect(() => saveConfig(context)).toThrow(
+        "injected temp-file write failure"
+      );
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    expect(readFileSync(configPath(), "utf-8")).toBe(before);
+    expect(readdirSync(agentDir)).toEqual(["advisor.json"]);
+    expect(() => loadConfig(context)).not.toThrow();
+  });
+
+  test("rejects a save if advisor.json changes before atomic replacement", () => {
+    writeFileSync(
+      configPath(),
+      JSON.stringify({ advisor: "openai-codex/advisor", simpleMode: false })
+    );
+    loadConfig(context);
+    setShowUsageFooterRef(true);
+    const concurrent = JSON.stringify({ externallyEdited: true });
+    let changed = false;
+
+    const writeSpy = spyOn(fs, "writeFileSync").mockImplementation(
+      (...args) => {
+        const result = originalWriteFileSync(
+          atomicWriteDescriptor(args[0]),
+          String(args[1]),
+          "utf-8"
+        );
+
+        if (!changed) {
+          originalWriteFileSync(configPath(), concurrent, "utf-8");
+          changed = true;
+        }
+
+        return result;
+      }
+    );
+
+    try {
+      expect(() => saveConfig(context)).toThrow("changed during the update");
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    expect(changed).toBe(true);
+    expect(readFileSync(configPath(), "utf-8")).toBe(concurrent);
+    expect(readdirSync(agentDir)).toEqual(["advisor.json"]);
+  });
+
+  test("skips a redundant outcome-logging write so a later failure cannot roll back a committed save", () => {
+    writeFileSync(configPath(), JSON.stringify({ simpleMode: false }));
+    loadConfig(context);
+    const settings = { ...getAdvisorSettings(), simpleMode: true };
+
+    const outcomeWriteSpy = spyOn(
+      configStorageModule,
+      "saveGlobalOutcomeLogging"
+    ).mockImplementation(() => {
+      throw new Error("injected outcome write failure");
+    });
+
+    try {
+      expect(() => saveAdvisorSettings(context, settings)).not.toThrow();
+      expect(outcomeWriteSpy).not.toHaveBeenCalled();
+      expect(getAdvisorSettings().simpleMode).toBe(true);
+
+      expect(() =>
+        saveAdvisorSettings(context, {
+          ...getAdvisorSettings(),
+          outcomeLogging: true,
+        })
+      ).toThrow("injected outcome write failure");
+      expect(outcomeWriteSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      outcomeWriteSpy.mockRestore();
+    }
   });
 
   test("does not replace malformed configuration during a save", () => {
@@ -513,11 +636,10 @@ describe("Advisor argument persistence", () => {
 
 describe("Config schema consistency", () => {
   test("every AdvisorConfig key has exactly one schema entry", () => {
-    // Compile-time coverage (satisfies Record<keyof AdvisorConfig, ...>)
-    // guarantees no missing or extra keys; this pins the exact 52-key set.
     const schemaKeys = Object.keys(CONFIG_SCHEMA).toSorted();
     expect(schemaKeys).toEqual([
       "advisor",
+      "advisorActivation",
       "advisorAgentsMdContext",
       "advisorAutoLoopGate",
       "advisorBlockOnBlocked",
@@ -560,6 +682,7 @@ describe("Config schema consistency", () => {
       "advisorToolResultMaxLines",
       "advisorToolsEnabled",
       "advisorTrackedFileContent",
+      "advisorTrackedFileHandoff",
       "advisorUntrackedContent",
       "alwaysOn",
       "contextMaxChars",
@@ -576,6 +699,7 @@ describe("Config schema consistency", () => {
   test("persisted schema keys include every persisted setting", () => {
     expect([...SAVED_CONFIG_KEYS].toSorted()).toEqual([
       "advisor",
+      "advisorActivation",
       "advisorAgentsMdContext",
       "advisorAutoLoopGate",
       "advisorBlockOnBlocked",
@@ -617,6 +741,7 @@ describe("Config schema consistency", () => {
       "advisorToolResultMaxLines",
       "advisorToolsEnabled",
       "advisorTrackedFileContent",
+      "advisorTrackedFileHandoff",
       "advisorUntrackedContent",
       "alwaysOn",
       "contextMaxChars",
@@ -627,7 +752,7 @@ describe("Config schema consistency", () => {
       "showUsageFooter",
       "simpleMode",
     ]);
-    expect(SAVED_CONFIG_KEYS).toHaveLength(51);
+    expect(SAVED_CONFIG_KEYS).toHaveLength(53);
     expect(CONFIG_SCHEMA.advisorOutcomeLogging.persisted).toBe(false);
   });
 });

@@ -13,6 +13,7 @@ var JEV_API_KEY_CLASSIFIER = "jev-api-key";
 var DEFAULT_JEV_TIMEOUT_MS = 8000;
 var DEFAULT_SCOUT_TIMEOUT_MS = 30000;
 var MAX_SCOUT_TIMEOUT_MS = 2147483647;
+var MAX_JEV_TIMEOUT_MS = 2147483647;
 var DEFAULT_JEV_DIGEST_MAX_CHARS = 4000;
 var DEFAULT_JEV_PRICE_PER_MTOK = 0.042;
 var DEFAULT_JEV_FILTER_SKIP_CONFIDENCE = 0.85;
@@ -37,6 +38,10 @@ var GATE_FAILURE_MODES = [
   "block-session",
   "block-tool",
   "warn-and-continue"
+];
+var TRACKED_FILE_HANDOFF_MODES = [
+  "advisor-named",
+  "executor"
 ];
 
 // src/config/state.ts
@@ -64,6 +69,7 @@ var advisorSessionSummaryRef = false;
 var advisorLogFeedbackRef = false;
 var simpleModeRef = false;
 var advisorToolsEnabledRef = true;
+var advisorActivationRef = "persistent";
 var alwaysOnRef = false;
 var advisorFailureModeRef = "block-session";
 var advisorHerdrIntegrationRef = true;
@@ -91,6 +97,7 @@ var advisorToolPoliciesRef = {};
 var advisorOutcomeLoggingRef = false;
 var advisorUntrackedContentRef = false;
 var advisorTrackedFileContentRef = false;
+var advisorTrackedFileHandoffRef = "advisor-named";
 var advisorScoutEnabledRef = false;
 var advisorScoutTimeoutMsRef = DEFAULT_SCOUT_TIMEOUT_MS;
 var showUsageDetailsRef = true;
@@ -174,6 +181,9 @@ var setSimpleModeRef = (enabled) => {
 var setAdvisorToolsEnabledRef = (enabled) => {
   advisorToolsEnabledRef = enabled;
 };
+var setAdvisorActivationRef = (activation) => {
+  advisorActivationRef = activation;
+};
 var setAlwaysOnRef = (enabled) => {
   alwaysOnRef = enabled;
 };
@@ -254,6 +264,9 @@ var setAdvisorUntrackedContentRef = (enabled) => {
 var setAdvisorTrackedFileContentRef = (enabled) => {
   advisorTrackedFileContentRef = enabled;
 };
+var setAdvisorTrackedFileHandoffRef = (mode) => {
+  advisorTrackedFileHandoffRef = mode;
+};
 var setAdvisorScoutEnabledRef = (enabled) => {
   advisorScoutEnabledRef = enabled;
 };
@@ -267,6 +280,7 @@ var setShowUsageFooterRef = (enabled) => {
   showUsageFooterRef = enabled;
 };
 var getAdvisorSettings = () => ({
+  advisorActivation: advisorActivationRef,
   advisorToolsEnabled: advisorToolsEnabledRef,
   agentsMdContext: advisorAgentsMdContextRef,
   alwaysOn: alwaysOnRef,
@@ -315,6 +329,7 @@ var getAdvisorSettings = () => ({
   toolResultMaxBytes: advisorToolResultMaxBytesRef,
   toolResultMaxLines: advisorToolResultMaxLinesRef,
   trackedFileContent: advisorTrackedFileContentRef,
+  trackedFileHandoff: advisorTrackedFileHandoffRef,
   untrackedContent: advisorUntrackedContentRef
 });
 var getAdvisorMaxCallsPerSession = () => getAdvisorSettings().maxCallsPerSession;
@@ -362,7 +377,7 @@ var capUtf8Bytes = (value, maxBytes) => {
 };
 
 // src/git.ts
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 var GIT_CONTEXT_LEVELS = ["off", "summary", "full"];
 var GIT_CONTEXT_LEVEL_SET = new Set(GIT_CONTEXT_LEVELS);
 var isValidGitContextLevel = (value) => isString(value) && GIT_CONTEXT_LEVEL_SET.has(value);
@@ -388,6 +403,23 @@ var capRepositoryContext = (value, maxChars) => {
 var EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 var GIT_TOTAL_TIMEOUT_MS = 5000;
 var GIT_MAX_BUFFER = 16 * 1024 * 1024;
+var execFileText = (file, args, options) => new Promise((resolve, reject) => {
+  execFile(file, args, options, (error, stdout) => {
+    if (error) {
+      reject(error);
+      return;
+    }
+    resolve(String(stdout));
+  });
+});
+var execGit = (args, cwd, timeoutMs) => execFileText("git", args, {
+  cwd,
+  encoding: "utf-8",
+  maxBuffer: GIT_MAX_BUFFER,
+  shell: false,
+  timeout: timeoutMs,
+  windowsHide: true
+});
 var deadlineRunner = () => {
   const expiresAt = Date.now() + GIT_TOTAL_TIMEOUT_MS;
   return (args, cwd) => {
@@ -395,31 +427,23 @@ var deadlineRunner = () => {
     if (remaining <= 0) {
       throw new Error("Git context collection exceeded its time budget.");
     }
-    return execFileSync("git", args, {
-      cwd,
-      encoding: "utf-8",
-      maxBuffer: GIT_MAX_BUFFER,
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: remaining,
-      windowsHide: true
-    });
+    return execGit(args, cwd, remaining);
   };
 };
-var diffBase = (run, cwd) => {
+var diffBase = async (run, cwd) => {
   try {
-    run(["rev-parse", "--verify", "--quiet", "HEAD"], cwd);
+    await run(["rev-parse", "--verify", "--quiet", "HEAD"], cwd);
     return "HEAD";
   } catch {
     return EMPTY_TREE;
   }
 };
-var collectGitContext = (cwd, level, maxChars, redact = (value) => value, run = deadlineRunner()) => {
+var collectGitContext = async (cwd, level, maxChars, redact = (value) => value, run = deadlineRunner()) => {
   if (level === "off" || maxChars <= 0) {
     return { level: "off", status: "disabled", text: "" };
   }
   try {
-    run(["rev-parse", "--is-inside-work-tree"], cwd);
+    await run(["rev-parse", "--is-inside-work-tree"], cwd);
   } catch (error) {
     return {
       detail: error instanceof Error ? error.message : String(error),
@@ -429,10 +453,13 @@ var collectGitContext = (cwd, level, maxChars, redact = (value) => value, run = 
     };
   }
   try {
-    const base = diffBase(run, cwd);
-    const nameStatus = run(["diff", "--name-status", base], cwd).trim();
-    const shortstat = run(["diff", "--shortstat", base], cwd).trim();
-    const untracked = run(["ls-files", "--others", "--exclude-standard"], cwd).trim();
+    const base = await diffBase(run, cwd);
+    const nameStatusOutput = await run(["diff", "--name-status", base], cwd);
+    const shortstatOutput = await run(["diff", "--shortstat", base], cwd);
+    const untrackedOutput = await run(["ls-files", "--others", "--exclude-standard"], cwd);
+    const nameStatus = nameStatusOutput.trim();
+    const shortstat = shortstatOutput.trim();
+    const untracked = untrackedOutput.trim();
     if (!(nameStatus || untracked)) {
       return { level, status: "no-changes", text: "" };
     }
@@ -445,7 +472,7 @@ ${nameStatus}` : "",
 ${untracked}` : ""
     ];
     if (level === "full") {
-      const patch = run(["diff", base], cwd);
+      const patch = await run(["diff", base], cwd);
       sections.push(patch.trim() ? `Patch:
 ${patch}` : "Patch: (no tracked-file content changes)");
     } else {
@@ -534,9 +561,11 @@ var isValidLoopThreshold = (value) => typeof value === "number" && Number.isSafe
 var isValidMaxCallsPerSession = (value) => isValidNonNegativeSafeInteger(value);
 var GATE_FAILURE_MODE_NAMES = new Set(GATE_FAILURE_MODES);
 var isValidGateFailureMode = (value) => isString(value) && GATE_FAILURE_MODE_NAMES.has(value);
+var TRACKED_FILE_HANDOFF_MODE_NAMES = new Set(TRACKED_FILE_HANDOFF_MODES);
+var isValidTrackedFileHandoffMode = (value) => isString(value) && TRACKED_FILE_HANDOFF_MODE_NAMES.has(value);
 var isValidToolResultMaxLines = (value) => isValidNonNegativeSafeInteger(value);
 var isValidToolResultMaxBytes = (value) => isValidNonNegativeSafeInteger(value);
-var isValidJevTimeoutMs = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+var isValidJevTimeoutMs = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_JEV_TIMEOUT_MS;
 var isValidScoutTimeoutMs = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_SCOUT_TIMEOUT_MS;
 var isValidJevDigestMaxChars = (value) => isValidNonNegativeSafeInteger(value);
 var isValidJevPricePerMtok = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -555,6 +584,13 @@ var CONFIG_SCHEMA = {
     current: () => configuredModelRef(advisorRef),
     persisted: true,
     type: "string"
+  },
+  advisorActivation: {
+    accepted: "persistent or session",
+    current: () => advisorActivationRef,
+    persisted: true,
+    type: "enum",
+    validate: (value) => value === "persistent" || value === "session"
   },
   advisorAgentsMdContext: {
     accepted: "true or false",
@@ -705,7 +741,7 @@ var CONFIG_SCHEMA = {
     validate: isValidJevPricePerMtok
   },
   advisorJevTimeoutMs: {
-    accepted: "a positive safe integer",
+    accepted: `a positive safe integer no greater than ${MAX_JEV_TIMEOUT_MS} milliseconds`,
     current: () => advisorJevTimeoutMsRef,
     persisted: true,
     type: "number",
@@ -828,6 +864,13 @@ var CONFIG_SCHEMA = {
     current: () => advisorTrackedFileContentRef,
     persisted: true,
     type: "boolean"
+  },
+  advisorTrackedFileHandoff: {
+    accepted: TRACKED_FILE_HANDOFF_MODES.join(", "),
+    current: () => advisorTrackedFileHandoffRef,
+    persisted: true,
+    type: "enum",
+    validate: isValidTrackedFileHandoffMode
   },
   advisorUntrackedContent: {
     accepted: "true or false",
@@ -957,6 +1000,70 @@ var parseArgs = (args) => {
   setContextMaxCharsRef(nextContextMaxChars);
 };
 
+// src/config/session-overrides.ts
+var SESSION_ACTIVATION_KEYS = [
+  "advisor",
+  "advisorEffort",
+  "advisorFallbackModel",
+  "contextMaxChars",
+  "executor",
+  "executorEffort"
+];
+var overrides = new WeakMap;
+var sessionKey = (ctx) => ctx.sessionManager ?? ctx;
+var getSessionActivationOverrides = (ctx) => overrides.get(sessionKey(ctx));
+var applySessionActivationOverrides = (ctx) => {
+  const values = getSessionActivationOverrides(ctx);
+  if (!values) {
+    return;
+  }
+  if (Object.hasOwn(values, "advisor")) {
+    setAdvisorRef(values.advisor ?? "");
+  }
+  if (Object.hasOwn(values, "advisorEffort")) {
+    setAdvisorEffortRef(values.advisorEffort);
+  }
+  if (Object.hasOwn(values, "advisorFallbackModel")) {
+    setAdvisorFallbackModelRef(values.advisorFallbackModel);
+  }
+  if (values.contextMaxChars !== undefined) {
+    setContextMaxCharsRef(values.contextMaxChars);
+  }
+  if (Object.hasOwn(values, "executor")) {
+    setExecutorRef(values.executor ?? "");
+  }
+  if (Object.hasOwn(values, "executorEffort")) {
+    setExecutorEffortRef(values.executorEffort);
+  }
+};
+var rememberSessionActivationOverrides = (ctx, previous, current) => {
+  const next = { ...getSessionActivationOverrides(ctx) };
+  for (const key of SESSION_ACTIVATION_KEYS) {
+    if (previous[key] !== current[key]) {
+      Object.assign(next, { [key]: current[key] });
+    }
+  }
+  if (Object.keys(next).length > 0) {
+    overrides.set(sessionKey(ctx), next);
+  }
+};
+var clearSessionActivationOverrides = (ctx, keys = SESSION_ACTIVATION_KEYS) => {
+  const key = sessionKey(ctx);
+  const existing = overrides.get(key);
+  if (!existing) {
+    return;
+  }
+  const remaining = { ...existing };
+  for (const name of keys) {
+    Reflect.deleteProperty(remaining, name);
+  }
+  if (Object.keys(remaining).length === 0) {
+    overrides.delete(key);
+  } else {
+    overrides.set(key, remaining);
+  }
+};
+
 // src/config/storage.ts
 import { randomUUID } from "node:crypto";
 import {
@@ -1008,6 +1115,7 @@ var resetDefaults = () => {
   setAdvisorSessionSummaryRef(false);
   setAdvisorLogFeedbackRef(false);
   setSimpleModeRef(false);
+  setAdvisorActivationRef("persistent");
   setAdvisorToolsEnabledRef(true);
   setAlwaysOnRef(false);
   setAdvisorFailureModeRef("block-session");
@@ -1035,6 +1143,7 @@ var resetDefaults = () => {
   setAdvisorOutcomeLoggingRef(false);
   setAdvisorUntrackedContentRef(false);
   setAdvisorTrackedFileContentRef(false);
+  setAdvisorTrackedFileHandoffRef("advisor-named");
   setAdvisorScoutEnabledRef(false);
   setAdvisorScoutTimeoutMsRef(DEFAULT_SCOUT_TIMEOUT_MS);
   setShowUsageDetailsRef(true);
@@ -1077,6 +1186,7 @@ var applyConfig = (config) => {
   applyOptionalConfig(config, "showUsageDetails", setShowUsageDetailsRef);
   applyOptionalConfig(config, "showUsageFooter", setShowUsageFooterRef);
   applyOptionalConfig(config, "simpleMode", setSimpleModeRef);
+  applyOptionalConfig(config, "advisorActivation", setAdvisorActivationRef);
   applyOptionalConfig(config, "advisorToolsEnabled", setAdvisorToolsEnabledRef);
   applyOptionalConfig(config, "alwaysOn", setAlwaysOnRef);
   applyOptionalConfig(config, "gateFailureMode", setAdvisorFailureModeRef);
@@ -1103,6 +1213,7 @@ var applyConfig = (config) => {
   applyOptionalConfig(config, "advisorToolPolicies", setAdvisorToolPoliciesRef);
   applyOptionalConfig(config, "advisorUntrackedContent", setAdvisorUntrackedContentRef);
   applyOptionalConfig(config, "advisorTrackedFileContent", setAdvisorTrackedFileContentRef);
+  applyOptionalConfig(config, "advisorTrackedFileHandoff", setAdvisorTrackedFileHandoffRef);
   applyOptionalConfig(config, "advisorOutcomeLogging", setAdvisorOutcomeLoggingRef);
 };
 
@@ -1209,6 +1320,11 @@ var loadConfig = (_ctx) => {
       warnedUnknownConfigIdentities.add(warningIdentity);
     }
   }
+  if (advisorActivationRef === "session") {
+    applySessionActivationOverrides(_ctx);
+  } else {
+    clearSessionActivationOverrides(_ctx);
+  }
   setAdvisorOutcomeLoggingRef(globalConfig?.advisorOutcomeLogging === true);
   loadedConfigState = currentConfigState();
   loadedConfigPath = global;
@@ -1224,14 +1340,16 @@ var saveConfig = (_ctx, options = {}) => {
   const persistExecutor = options.persistExecutor ?? true;
   const current = currentConfigState();
   const baseline = loadedConfigPath === path ? loadedConfigState : undefined;
-  const changedKeys = baseline ? SAVED_CONFIG_KEYS.filter((key) => !sameConfigValue(current[key], baseline[key])) : [...SAVED_CONFIG_KEYS];
+  const forcedKeys = new Set(options.forceKeys);
+  const changedKeys = baseline ? SAVED_CONFIG_KEYS.filter((key) => forcedKeys.has(key) || !sameConfigValue(current[key], baseline[key])) : [...SAVED_CONFIG_KEYS];
   if (changedKeys.length === 0) {
     return path;
   }
+  const identity = configFileIdentity(path);
   const existing = readConfigForSave(path);
   const data = applyChangedConfigValues(existing, current, changedKeys, persistAdvisor, persistExecutor);
-  writeFileSync(path, `${JSON.stringify(data, null, 2)}
-`);
+  writeConfigAtomically(path, `${JSON.stringify(data, null, 2)}
+`, identity);
   resetConfigCache();
   const nextLoadedState = { ...current };
   if (!persistAdvisor) {
@@ -1466,12 +1584,10 @@ var getExplicitModelError = (ctx, ref, label, overridden, availableRefs) => {
     }
   }
 };
-var planActivationModels = (ctx, executor, advisor, pendingExecutorRef, persisted, executorOverride, advisorOverride, availableRefs) => {
-  const pendingExecutor = !executorOverride && persisted.executor && pendingExecutorRef && isSelectableModel(ctx, pendingExecutorRef, availableRefs) ? pendingExecutorRef : undefined;
-  const executorConfigured = executorOverride || Boolean(pendingExecutor) || !persisted.executor || isSelectableModel(ctx, executor, availableRefs);
+var planActivationModels = (ctx, executor, advisor, persisted, executorOverride, advisorOverride, availableRefs) => {
+  const executorConfigured = executorOverride || !persisted.executor || isSelectableModel(ctx, executor, availableRefs);
   const advisorConfigured = advisorOverride || Boolean(persisted.advisor && isSelectableModel(ctx, advisor, availableRefs));
   return {
-    pendingExecutor,
     selectAdvisor: !advisorConfigured,
     selectExecutor: !executorConfigured
   };
@@ -1678,8 +1794,10 @@ var FALLBACK_ADVISOR_MODEL_DISABLED = "Disabled (no fallback)";
 var EXECUTOR_FOLLOWS_SESSION_MODEL = "Current session model (no override)";
 
 // src/commands/model-picker.ts
+var isCurrentChoice = (choice, canContinue) => Boolean(choice) && canContinue();
 var selectAdvisorModels = async (ctx, options) => {
-  if (!ctx.hasUI) {
+  const canContinue = () => options.canContinue?.() ?? true;
+  if (!canContinue() || !ctx.hasUI) {
     return;
   }
   const refs = getAvailableModelRefs(ctx);
@@ -1708,11 +1826,11 @@ var selectAdvisorModels = async (ctx, options) => {
       title: t("modelPicker.selectExecutor", "Select Executor Model"),
       tui
     }));
-    if (!selectedExecutor) {
+    if (!isCurrentChoice(selectedExecutor, canContinue)) {
       return;
     }
     const selectedExecutorEffort = await ctx.ui.select(t("modelPicker.executorEffort", "Select Executor Reasoning/Thinking Level"), effortChoices(executorEffort));
-    if (!selectedExecutorEffort) {
+    if (!isCurrentChoice(selectedExecutorEffort, canContinue)) {
       return;
     }
     executor = selectedExecutor === EXECUTOR_FOLLOWS_SESSION_MODEL ? "" : selectedExecutor;
@@ -1729,11 +1847,11 @@ var selectAdvisorModels = async (ctx, options) => {
       title: t("modelPicker.selectAdvisor", "Select Advisor Model"),
       tui
     }));
-    if (!selectedAdvisor) {
+    if (!isCurrentChoice(selectedAdvisor, canContinue)) {
       return;
     }
     const selectedAdvisorEffort = await ctx.ui.select(t("modelPicker.advisorEffort", "Select Advisor Reasoning/Thinking Level"), effortChoices(advisorEffort));
-    if (!selectedAdvisorEffort) {
+    if (!isCurrentChoice(selectedAdvisorEffort, canContinue)) {
       return;
     }
     advisor = selectedAdvisor;
@@ -1755,7 +1873,7 @@ var selectAdvisorModels = async (ctx, options) => {
     title: t("modelPicker.selectFallbackAdvisor", "Select Fallback Advisor Model (optional)"),
     tui
   }));
-  if (selectedFallback === undefined) {
+  if (selectedFallback === undefined || !canContinue()) {
     return;
   }
   advisorFallbackModel = selectedFallback === FALLBACK_ADVISOR_MODEL_DISABLED ? undefined : selectedFallback;
@@ -1776,29 +1894,62 @@ import net from "node:net";
 
 // src/redaction.ts
 var REDACTION_MARKER = "[REDACTED SECRET]";
-var PEM_BEGIN_PATTERN = /-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----/giu;
-var PEM_END_PATTERN = /-----END(?: [A-Z0-9]+)? PRIVATE KEY-----/iu;
+var MAX_REDACTION_CHARS = 65536;
+var OVERSIZED_MARKER = "[Redaction omitted: input exceeds 65536 characters]";
+var PEM_MARKER_PATTERN = /-----(?<action>BEGIN|END)(?: (?<type>[A-Z0-9]+))? PRIVATE KEY-----/giu;
 var CREDENTIAL_NAME = String.raw`(?:api[_-]?key|token|secret|password|passwd)`;
-var SECRET_ASSIGNMENT_PATTERN = new RegExp(String.raw`(?:(?:"(?:[a-z0-9]+[_-])*?${CREDENTIAL_NAME}"|'(?:[a-z0-9]+[_-])*?${CREDENTIAL_NAME}')|(?:\b|_)${CREDENTIAL_NAME})[ \t]*[:=][ \t]*(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|"(?:\\.|[^"\r\n])*(?=\r?\n|$)|'(?:\\.|[^'\r\n])*(?=\r?\n|$)|[^\s"'&,;)}\]]+)`, "giu");
+var ASSIGNMENT_START = String.raw`(?:(?:"(?:[a-z0-9]+[_-])*?${CREDENTIAL_NAME}"|'(?:[a-z0-9]+[_-])*?${CREDENTIAL_NAME}')|(?:\b|_)${CREDENTIAL_NAME})[ \t]*[:=][ \t]*`;
+var SECRET_ASSIGNMENT_PATTERN = new RegExp(String.raw`${ASSIGNMENT_START}(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|"(?:\\[^\r\n]|[^"\\\r\n]|\\(?=\r?\n|\r|$))*(?=\r?\n|\r|$)|'(?:\\[^\r\n]|[^'\\\r\n]|\\(?=\r?\n|\r|$))*(?=\r?\n|\r|$)|[^\s"'&,;)}\]]+)`, "giu");
+var ASSIGNMENT_START_PATTERN = new RegExp(ASSIGNMENT_START, "giu");
+var BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu;
 var SECRET_PATTERNS = [
-  /-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----[\s\S]*?-----END(?: [A-Z0-9]+)? PRIVATE KEY-----/giu,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu,
-  SECRET_ASSIGNMENT_PATTERN,
-  /(?<scheme>[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/giu,
+  /(?<scheme>(?<![a-z0-9+.-])[a-z0-9+.-]+:\/\/)[^\s/@:]+:[^\s/@]+@/giu,
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/gu,
   /\b(?:aws_secret_access_key|aws_session_token)\s*[:=]\s*[^\s"'&,;)}\]]+/giu
 ];
-var redactUnterminatedPem = (value) => {
-  const begins = [...value.matchAll(PEM_BEGIN_PATTERN)];
-  const lastBegin = begins.at(-1);
-  if (lastBegin?.index === undefined) {
-    return value;
+var redactPem = (value) => {
+  const parts = [];
+  const stack = [];
+  let copied = 0;
+  for (const match of value.matchAll(PEM_MARKER_PATTERN)) {
+    const type = (match.groups?.type ?? "").toUpperCase();
+    if (match.groups?.action.toUpperCase() === "BEGIN") {
+      if (stack.length === 0) {
+        parts.push(value.slice(copied, match.index));
+      }
+      stack.push(type);
+    } else if (stack.length > 0) {
+      if (stack.pop() !== type) {
+        return `${parts.join("")}${REDACTION_MARKER}`;
+      }
+      if (stack.length === 0) {
+        parts.push(REDACTION_MARKER);
+        copied = match.index + match[0].length;
+      }
+    }
   }
-  const hasEnd = PEM_END_PATTERN.test(value.slice(lastBegin.index + lastBegin[0].length));
-  return hasEnd ? value : `${value.slice(0, lastBegin.index)}${REDACTION_MARKER}`;
+  return stack.length > 0 ? `${parts.join("")}${REDACTION_MARKER}` : `${parts.join("")}${value.slice(copied)}`;
+};
+var redactAssignments = (value) => {
+  const parts = [];
+  let copied = 0;
+  for (const match of value.matchAll(SECRET_ASSIGNMENT_PATTERN)) {
+    parts.push(value.slice(copied, match.index), REDACTION_MARKER);
+    const starts = match[0].matchAll(ASSIGNMENT_START_PATTERN);
+    starts.next();
+    if (!starts.next().done) {
+      return parts.join("");
+    }
+    copied = match.index + match[0].length;
+  }
+  return `${parts.join("")}${value.slice(copied)}`;
 };
 var redactSecrets = (value) => {
-  let redacted = redactUnterminatedPem(value);
+  if (value.length > MAX_REDACTION_CHARS) {
+    return OVERSIZED_MARKER;
+  }
+  let redacted = redactPem(value).replaceAll(BEARER_PATTERN, REDACTION_MARKER);
+  redacted = redactAssignments(redacted);
   for (const pattern of SECRET_PATTERNS) {
     redacted = redacted.replace(pattern, (_match, scheme) => isString(scheme) ? `${scheme}${REDACTION_MARKER}@` : REDACTION_MARKER);
   }
@@ -2352,7 +2503,7 @@ var sessionContextEntries = (ctx) => {
 import { randomUUID as randomUUID2 } from "node:crypto";
 
 // src/attachments.ts
-import { execFileSync as execFileSync2 } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
@@ -2379,7 +2530,7 @@ var normalizeRequestedPath = (root, value) => {
   }
   return normalizeRelativePath(root, value);
 };
-var git = (cwd, args) => execFileSync2("git", args, {
+var git = (cwd, args) => execFileSync("git", args, {
   cwd,
   encoding: "utf-8",
   maxBuffer: 16 * 1024 * 1024,
@@ -2395,30 +2546,37 @@ var repositoryRoot = (cwd) => {
     return Promise.resolve();
   }
 };
-var untracked = (cwd, path) => {
-  const output = git(cwd, [
-    "ls-files",
-    "--others",
-    "--exclude-standard",
-    "-z",
-    "--",
-    path
-  ]);
-  const expected = normalizeRelativePath(cwd, path);
-  return output.split("\x00").filter(Boolean).some((entry) => normalizeRelativePath(cwd, entry) === expected);
-};
-var tracked = (cwd, path) => {
-  const output = git(cwd, ["ls-files", "--stage", "-z", "--", path]);
-  const expected = normalizeRelativePath(cwd, path);
-  return output.split("\x00").some((entry) => {
-    if (!entry) {
-      return false;
+var MEMBERSHIP_QUERY_BATCH = 256;
+var normalizeAll = (root, paths) => new Set(paths.map((path) => normalizeRelativePath(root, path)));
+var permittedPaths = (root, paths, kind) => {
+  const wanted = normalizeAll(root, paths);
+  const permitted = new Set;
+  for (let start = 0;start < paths.length; start += MEMBERSHIP_QUERY_BATCH) {
+    const batch = paths.slice(start, start + MEMBERSHIP_QUERY_BATCH);
+    const output = kind === "tracked" ? git(root, ["ls-files", "--stage", "-z", "--", ...batch]) : git(root, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+      "--",
+      ...batch
+    ]);
+    for (const entry of output.split("\x00")) {
+      if (!entry) {
+        continue;
+      }
+      const name = kind === "tracked" ? entry.split("\t")[1] ?? "" : entry;
+      if (kind === "tracked" && entry.startsWith("160000 ")) {
+        continue;
+      }
+      const normalized = normalizeRelativePath(root, name);
+      if (wanted.has(normalized)) {
+        permitted.add(normalized);
+      }
     }
-    const [metadata, name] = entry.split("\t");
-    return name && normalizeRelativePath(cwd, name) === expected && !metadata.startsWith("160000 ");
-  });
+  }
+  return permitted;
 };
-var isPermitted = (root, path, kind) => kind === "tracked" ? tracked(root, path) : untracked(root, path);
 var readAttachment = async (root, normalizedName, redact, available) => {
   const absolute = resolve(root, normalizedName);
   if (!(within(root, absolute) && available > 0)) {
@@ -2464,16 +2622,24 @@ var readFiles = async (cwd, requested, enabled, redact, kind, totalLimit = ADVIS
     return [];
   }
   const unique = new Set;
-  const attachments = [];
-  let total = 0;
   for (const name of requested) {
     const normalizedName = normalizeRequestedPath(root, name);
     if (!normalizedName || unique.has(normalizedName) || imageFileCandidate(normalizedName)) {
       continue;
     }
     unique.add(normalizedName);
+  }
+  let permitted;
+  try {
+    permitted = permittedPaths(root, [...unique], kind);
+  } catch {
+    return [];
+  }
+  const attachments = [];
+  let total = 0;
+  for (const normalizedName of unique) {
     try {
-      if (!isPermitted(root, normalizedName, kind)) {
+      if (!permitted.has(normalizedName)) {
         continue;
       }
       const available = Math.min(ADVISOR_FILE_MAX_BYTES, totalLimit - total);
@@ -2754,16 +2920,17 @@ var imageFromPart = (part) => {
   }
   return imageFromBytes(bytes, part.mimeType);
 };
+var IMAGE_OMITTED_MARKER = "[Image omitted: unsupported format, invalid data, or over 4 MiB; pixels not reviewed]";
+var imageMarkerFromImage = (image, nonce = "") => {
+  const id = createHash("sha256").update(nonce).update(image.data).digest("hex").slice(0, 24);
+  return `[Image ref=img_${id}; pixels reviewed only if attached below]`;
+};
 var imageMarker = (part, nonce = "") => {
   if (part.type !== "image") {
     return;
   }
   const image = imageFromPart(part);
-  if (!image) {
-    return "[Image omitted: unsupported format, invalid data, or over 4 MiB; pixels not reviewed]";
-  }
-  const id = createHash("sha256").update(nonce).update(image.data).digest("hex").slice(0, 24);
-  return `[Image ref=img_${id}; pixels reviewed only if attached below]`;
+  return image ? imageMarkerFromImage(image, nonce) : IMAGE_OMITTED_MARKER;
 };
 var eligibleImagePart = (part) => part.type === "image" && isString(part.data) && isString(part.mimeType);
 var entryImageCensus = (content, conversation, nonce, seen) => {
@@ -2776,15 +2943,16 @@ var entryImageCensus = (content, conversation, nonce, seen) => {
     if (eligibleImagePart(part)) {
       parts += 1;
     }
-    const marker = imageMarker(part, nonce);
-    if (!marker || seen.has(marker) || !conversation.includes(marker)) {
+    if (part.type !== "image") {
       continue;
     }
     const image = imageFromPart(part);
-    if (image) {
-      seen.add(marker);
-      selected.push({ image, marker });
+    const marker = image ? imageMarkerFromImage(image, nonce) : IMAGE_OMITTED_MARKER;
+    if (!image || seen.has(marker) || !conversation.includes(marker)) {
+      continue;
     }
+    seen.add(marker);
+    selected.push({ image, marker });
   }
   return { parts, selected };
 };
@@ -2858,20 +3026,30 @@ var readImageFiles = async (cwd, requested, enabled, kind, remainingBytes, remai
     return { images: [], omitted: names.length };
   }
   const seen = new Set;
-  const images = [];
-  let omitted = 0;
-  let bytes = 0;
+  const candidates = [];
   for (const path of names) {
     const name = normalizeRequestedPath(root, path);
-    if (name && seen.has(name)) {
+    if (!name || seen.has(name)) {
       continue;
     }
-    if (name) {
-      seen.add(name);
+    seen.add(name);
+    const mime = imageMime(name);
+    if (mime) {
+      candidates.push({ mime, name });
     }
+  }
+  let permitted;
+  try {
+    permitted = permittedPaths(root, candidates.map((candidate) => candidate.name), kind);
+  } catch {
+    return { images: [], omitted: names.length };
+  }
+  const images = [];
+  let omitted = names.length - candidates.length;
+  let bytes = 0;
+  for (const { mime, name } of candidates) {
     try {
-      const mime = name && imageMime(name);
-      const image = name && mime && images.length < remainingCount && remainingBytes - bytes > 0 && isPermitted(root, name, kind) ? await readImageAttachment(root, name, mime, remainingBytes - bytes) : undefined;
+      const image = images.length < remainingCount && remainingBytes - bytes > 0 && permitted.has(name) ? await readImageAttachment(root, name, mime, remainingBytes - bytes) : undefined;
       if (image) {
         images.push(image);
         bytes += image.bytes;
@@ -4132,10 +4310,19 @@ var advisorRepositoryContext = (result, requested, allowed, budget) => {
 `);
 };
 var advisorRequestConversation = (ctx, maxChars = contextMaxCharsRef, describeImages = false, imageNonce = "") => recentConversation(ctx, maxChars, undefined, undefined, undefined, undefined, describeImages, imageNonce);
+var trackedFileHandoffGuidelines = () => {
+  if (!advisorTrackedFileContentRef) {
+    return [];
+  }
+  return [
+    advisorTrackedFileHandoffRef === "executor" ? "Tracked files may be attached before the Advisor names them. When your question or draft depends on specific repository documents, attach them with `includeTrackedFiles` on the first consultation. Prefer a few key files within the size limits." : "Attach tracked files with `includeTrackedFiles` only after the Advisor names them."
+  ];
+};
 var advisorInvocationGuidelines = () => {
   if (isSimpleMode()) {
     return [
-      "When uncertain and normal available tools cannot resolve it, call ask_advisor for a second opinion."
+      "When uncertain and normal available tools cannot resolve it, call ask_advisor for a second opinion.",
+      ...trackedFileHandoffGuidelines()
     ];
   }
   const guidelines = [];
@@ -4154,6 +4341,7 @@ var advisorInvocationGuidelines = () => {
   if (guidelines.length > 0) {
     guidelines.push("Call ask_advisor with an empty object by default. Do not invent a question merely to request a review: the Advisor already receives context. Include question only for a genuinely specific assumption or trade-off.");
   }
+  guidelines.push(...trackedFileHandoffGuidelines());
   return guidelines;
 };
 var ADVISOR_SYSTEM = [
@@ -4180,7 +4368,7 @@ var assembleConsultationContext = async (options) => {
   const allowed = advisorGitContextRef;
   const level = clampGitContextLevel(options.gitContext ?? allowed, allowed);
   const gitBudget = advisorGitContextBudget(contextMaxCharsRef, advisorGitContextMaxCharsRef);
-  const changes = collectGitContext(ctx.cwd, level, gitBudget, advisorRedactSecretsRef ? redactSecrets : undefined);
+  const changes = await collectGitContext(ctx.cwd, level, gitBudget, advisorRedactSecretsRef ? redactSecrets : undefined);
   const changeText = advisorRepositoryContext(changes, options.gitContext ?? allowed, level, gitBudget);
   const conversationBudget = Math.max(0, contextMaxCharsRef - changeText.length);
   const imageNonce = randomUUID2();
@@ -4646,6 +4834,12 @@ import {
 import { existsSync as existsSync2, readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
 import { join as join3 } from "node:path";
 import { getAgentDir as getAgentDir3 } from "@earendil-works/pi-coding-agent";
+var liveSettingsReader;
+var liveCache;
+var setLivePiSettings = (reader) => {
+  liveSettingsReader = reader;
+  liveCache = undefined;
+};
 var SETTING_RECHECK_INTERVAL_MS = 2000;
 var cache = new Map;
 var settingsIdentity = (path) => {
@@ -4665,6 +4859,19 @@ var readHideThinking = (path) => {
   }
 };
 var piHideThinkingEnabled = () => {
+  if (liveSettingsReader) {
+    const now = Date.now();
+    if (!liveCache || now - liveCache.readAt >= SETTING_RECHECK_INTERVAL_MS) {
+      const effective = liveSettingsReader();
+      liveCache = {
+        hidden: effective?.hideThinkingBlock,
+        readAt: now
+      };
+    }
+    if (liveCache.hidden !== undefined) {
+      return liveCache.hidden;
+    }
+  }
   const path = join3(getAgentDir3(), "settings.json");
   if (!existsSync2(path)) {
     return false;
@@ -5210,10 +5417,12 @@ class AdvisorSessionState {
   #followUps;
   #sessionTurnOrdinal = 0;
   #turnsSinceConsultation = 0;
+  sessionToolsEnabled = false;
   constructor(now) {
     this.#followUps = new AdvisorFollowUpCache(now);
   }
   resetTask() {
+    this.sessionToolsEnabled = false;
     this.#repetition = freshRepetition();
     this.#blockedReason = undefined;
     this.#ledger = freshAdviceLedger();
@@ -5509,7 +5718,6 @@ class CommandRuntime {
   requestManualRender = requestManualRender;
   scoutStatus;
   manualProgressSequence = 0;
-  pendingExecutorModelRef;
   suppressModelSelectionSync = false;
   toolAvailabilityRevision = 0;
   lastSameModelDisabled;
@@ -5570,8 +5778,13 @@ var loadCommandConfig = (ctx) => {
     return false;
   }
 };
-var prepareActivationModels = async (runtime, ctx, announce, executorOverride, advisorOverride) => {
-  const persisted = getPersistedModelRefs();
+var prepareActivationModels = async (runtime, ctx, announce, executorOverride, advisorOverride, canContinue) => {
+  const saved = getPersistedModelRefs();
+  const overrides = advisorActivationRef === "session" ? getSessionActivationOverrides(ctx) : undefined;
+  const persisted = {
+    advisor: overrides && Object.hasOwn(overrides, "advisor") ? advisorRef || undefined : saved.advisor,
+    executor: overrides && Object.hasOwn(overrides, "executor") ? executorRef || undefined : saved.executor
+  };
   const availableRefs = getAvailableModelRefs(ctx);
   const availableRefSet = availableRefs ? new Set(availableRefs) : undefined;
   const explicitError = getExplicitModelError(ctx, executorRef, "Executor", executorOverride, availableRefSet) ?? getExplicitModelError(ctx, advisorRef, "Advisor", advisorOverride, availableRefSet);
@@ -5579,25 +5792,30 @@ var prepareActivationModels = async (runtime, ctx, announce, executorOverride, a
     notify(ctx, explicitError, "error");
     return;
   }
-  const plan = planActivationModels(ctx, executorRef, advisorRef, runtime.pendingExecutorModelRef, persisted, executorOverride, advisorOverride, availableRefSet);
-  setExecutorRef(plan.pendingExecutor ?? executorRef);
+  const plan = planActivationModels(ctx, executorRef, advisorRef, persisted, executorOverride, advisorOverride, availableRefSet);
   if (!(plan.selectExecutor || plan.selectAdvisor)) {
-    return { pendingExecutor: plan.pendingExecutor, pickedModels: false };
+    return { pickedModels: false };
   }
   if (!announce) {
     notify(ctx, t("notify.modelsNotConfigured.message", "Advisor models are not configured or available. Run /advisor to choose them."), "error");
     return;
   }
   const selection = await selectAdvisorModels(ctx, {
+    canContinue,
     advisor: advisorOverride || persisted.advisor ? advisorRef : "",
     advisorEffort: advisorEffortRef,
     advisorFallbackModel: advisorFallbackModelRef,
-    executor: executorOverride || plan.pendingExecutor || persisted.executor ? executorRef : "",
+    executor: executorOverride || persisted.executor ? executorRef : "",
     executorEffort: executorEffortRef,
     selectAdvisor: plan.selectAdvisor,
     selectExecutor: plan.selectExecutor
+  }).catch((error) => {
+    if (!canContinue()) {
+      return;
+    }
+    throw error;
   });
-  if (!selection) {
+  if (!selection || !canContinue()) {
     return;
   }
   setAdvisorRef(selection.advisor);
@@ -5605,16 +5823,21 @@ var prepareActivationModels = async (runtime, ctx, announce, executorOverride, a
   setAdvisorEffortRef(selection.advisorEffort);
   setExecutorRef(selection.executor);
   setExecutorEffortRef(selection.executorEffort);
-  return { pendingExecutor: plan.pendingExecutor, pickedModels: true };
+  return { pickedModels: true };
 };
 
 // src/commands/advisor-tools.ts
 var ADVISOR_TOOL_NAMES = new Set(["ask_advisor", "record_advisor_outcome"]);
-var setAdvisorToolsActive = (pi, enabled) => {
+var ALL_ADVISOR_TOOL_NAMES = new Set([
+  ...ADVISOR_TOOL_NAMES,
+  "advisor_config"
+]);
+var CONFIGURATION_TOOL_NAME = new Set(["advisor_config"]);
+var setToolsActive = (pi, enabled, names) => {
   const current = pi.getActiveTools();
-  const next = current.filter((name) => enabled || !ADVISOR_TOOL_NAMES.has(name));
+  const next = current.filter((name) => enabled || !names.has(name));
   if (enabled) {
-    for (const name of ADVISOR_TOOL_NAMES) {
+    for (const name of names) {
       if (!next.includes(name)) {
         next.push(name);
       }
@@ -5624,6 +5847,8 @@ var setAdvisorToolsActive = (pi, enabled) => {
     pi.setActiveTools(next);
   }
 };
+var setAdvisorToolsActive = (pi, enabled, includeConfiguration = false) => setToolsActive(pi, enabled, includeConfiguration ? ALL_ADVISOR_TOOL_NAMES : ADVISOR_TOOL_NAMES);
+var enableAdvisorConfigurationTool = (pi) => setToolsActive(pi, true, CONFIGURATION_TOOL_NAME);
 
 // src/commands/activation.ts
 var resolveActivationModels = async (runtime, ctx, canContinue) => {
@@ -5658,7 +5883,9 @@ var resolveActivationModels = async (runtime, ctx, canContinue) => {
       error: `${t("activation.noExecutorApiKey.prefix", "No API key for Executor")} ${executorRef}`
     };
   }
-  return {};
+  return {
+    switchedExecutor: Boolean(executor) && !isMarkedSubagent()
+  };
 };
 var restoreActivationRefsIfCurrent = (canContinue, restoreRefs) => {
   if (canContinue()) {
@@ -5668,11 +5895,32 @@ var restoreActivationRefsIfCurrent = (canContinue, restoreRefs) => {
 var liveRefSnapshot = () => ({
   advisor: advisorRef,
   advisorEffort: advisorEffortRef,
+  advisorFallbackModel: advisorFallbackModelRef,
   contextMaxChars: contextMaxCharsRef,
   executor: executorRef,
   executorEffort: executorEffortRef
 });
-var persistSuccessfulActivation = (ctx, shouldSave, reenableTools, restoreRefs) => {
+var restoreActivationRefs = (previous, attempted) => {
+  if (advisorRef === attempted.advisor) {
+    setAdvisorRef(previous.advisor);
+  }
+  if (advisorEffortRef === attempted.advisorEffort) {
+    setAdvisorEffortRef(previous.advisorEffort);
+  }
+  if (advisorFallbackModelRef === attempted.advisorFallbackModel) {
+    setAdvisorFallbackModelRef(previous.advisorFallbackModel);
+  }
+  if (contextMaxCharsRef === attempted.contextMaxChars) {
+    setContextMaxCharsRef(previous.contextMaxChars);
+  }
+  if (executorRef === attempted.executor) {
+    setExecutorRef(previous.executor);
+  }
+  if (executorEffortRef === attempted.executorEffort) {
+    setExecutorEffortRef(previous.executorEffort);
+  }
+};
+var persistSuccessfulActivation = async (ctx, shouldSave, reenableTools, restoreRefs, restoreHostModel) => {
   if (!shouldSave) {
     return true;
   }
@@ -5680,47 +5928,33 @@ var persistSuccessfulActivation = (ctx, shouldSave, reenableTools, restoreRefs) 
     saveConfig(ctx, { persistAdvisor: true, persistExecutor: true });
   } catch (saveError) {
     if (!reenableTools) {
+      await restoreHostModel();
       throw saveError;
     }
     setAdvisorToolsEnabledRef(false);
     restoreRefs();
+    await restoreHostModel();
     const message = saveError instanceof Error ? saveError.message : String(saveError);
     notify(ctx, `${t("activation.saveFailed.prefix", "Could not save Advisor activation:")} ${message}`, "error");
     return false;
   }
   return true;
 };
+var announceActivation = (ctx, activeModel) => {
+  const activeExecutorRef = effectiveExecutorRef(ctx);
+  const activeExecutorEffort = effectiveExecutorEffort(ctx);
+  notify(ctx, `${t("activation.explanation", "The Advisor is a second-opinion model that reviews the Executor's context and returns risks, alternatives, and verification steps without changing files or running tools.")}
+
+${t("activation.flow", "Advisor flow")} ${sameModelAdvisorDisabled(ctx, activeModel) ? t("activation.flowConfigured", "configured") : t("activation.flowReady", "ready")} — Executor: ${activeExecutorRef} (thinking: ${activeExecutorEffort || "default"}) · Advisor: ${advisorRef} (thinking: ${advisorEffortRef || "default"})`, "info");
+};
 var activateAdvisor = async (runtime, args, ctx, announce = true) => {
   if (!loadCommandConfig(ctx)) {
-    return;
+    return false;
   }
   const { toolAvailabilityRevision } = runtime;
   const canContinue = () => runtime.toolAvailabilityRevision === toolAvailabilityRevision;
-  const previous = {
-    advisor: advisorRef,
-    advisorEffort: advisorEffortRef,
-    contextMaxChars: contextMaxCharsRef,
-    executor: executorRef,
-    executorEffort: executorEffortRef
-  };
-  const liveSnapshot = liveRefSnapshot;
-  const restoreRefs = (attempted) => {
-    if (advisorRef === attempted.advisor) {
-      setAdvisorRef(previous.advisor);
-    }
-    if (advisorEffortRef === attempted.advisorEffort) {
-      setAdvisorEffortRef(previous.advisorEffort);
-    }
-    if (contextMaxCharsRef === attempted.contextMaxChars) {
-      setContextMaxCharsRef(previous.contextMaxChars);
-    }
-    if (executorRef === attempted.executor) {
-      setExecutorRef(previous.executor);
-    }
-    if (executorEffortRef === attempted.executorEffort) {
-      setExecutorEffortRef(previous.executorEffort);
-    }
-  };
+  const previous = liveRefSnapshot();
+  const restoreRefs = (attempted) => restoreActivationRefs(previous, attempted);
   let attempted = liveRefSnapshot();
   const executorOverride = hasExecutorOverride(args);
   const advisorOverride = hasAdvisorOverride(args);
@@ -5729,45 +5963,50 @@ var activateAdvisor = async (runtime, args, ctx, announce = true) => {
     attempted = liveRefSnapshot();
     restoreRefs(attempted);
     notify(ctx, argumentError, "error");
-    return;
+    return false;
   }
-  const prepared = await prepareActivationModels(runtime, ctx, announce, executorOverride, advisorOverride);
+  attempted = liveRefSnapshot();
+  const prepared = await prepareActivationModels(runtime, ctx, announce, executorOverride, advisorOverride, canContinue);
   if (!prepared) {
     attempted = liveRefSnapshot();
     restoreActivationRefsIfCurrent(canContinue, () => restoreRefs(attempted));
-    return;
+    return false;
   }
-  const { cancelled, error } = await resolveActivationModels(runtime, ctx, canContinue);
+  const entryModel = ctx.model;
+  const { cancelled, error, switchedExecutor } = await resolveActivationModels(runtime, ctx, canContinue);
   if (cancelled || !canContinue()) {
-    return;
+    return false;
   }
   if (error) {
     restoreRefs(attempted);
     notify(ctx, error, "error");
-    return;
+    return false;
   }
-  const reenableTools = !advisorToolsEnabledRef;
+  const sessionScoped = advisorActivationRef === "session";
+  const reenableTools = !sessionScoped && !advisorToolsEnabledRef;
   if (reenableTools) {
     setAdvisorToolsEnabledRef(true);
   }
-  const shouldSave = Boolean(args.trim() || prepared.pickedModels || prepared.pendingExecutor || reenableTools);
-  if (!persistSuccessfulActivation(ctx, shouldSave, reenableTools, () => restoreRefs(liveRefSnapshot()))) {
-    return;
+  const shouldSave = !sessionScoped && Boolean(args.trim() || prepared.pickedModels || reenableTools);
+  const restoreHostModel = () => switchedExecutor && entryModel ? runtime.setExecutorModel(entryModel) : Promise.resolve(false);
+  if (!await persistSuccessfulActivation(ctx, shouldSave, reenableTools, () => restoreRefs(liveRefSnapshot()), restoreHostModel)) {
+    return false;
   }
-  runtime.pendingExecutorModelRef = undefined;
   if (executorEffortRef && !isMarkedSubagent()) {
     runtime.pi.setThinkingLevel(executorEffortRef);
   }
-  setAdvisorToolsActive(runtime.pi, true);
+  if (sessionScoped) {
+    rememberSessionActivationOverrides(ctx, previous, liveRefSnapshot());
+    rebaseConfigBaseline();
+    runtime.advisorSessionState.sessionToolsEnabled = true;
+  }
+  setAdvisorToolsActive(runtime.pi, true, sessionScoped);
   const activeModel = followsSessionExecutor() ? ctx.model : findConfiguredModel(ctx, executorRef);
   runtime.updateSameModelNotice(ctx, activeModel);
   if (announce) {
-    const activeExecutorRef = effectiveExecutorRef(ctx);
-    const activeExecutorEffort = effectiveExecutorEffort(ctx);
-    notify(ctx, `${t("activation.explanation", "The Advisor is a second-opinion model that reviews the Executor's context and returns risks, alternatives, and verification steps without changing files or running tools.")}
-
-${t("activation.flow", "Advisor flow")} ${sameModelAdvisorDisabled(ctx, activeModel) ? t("activation.flowConfigured", "configured") : t("activation.flowReady", "ready")} — Executor: ${activeExecutorRef} (thinking: ${activeExecutorEffort || "default"}) · Advisor: ${advisorRef} (thinking: ${advisorEffortRef || "default"})`, "info");
+    announceActivation(ctx, activeModel);
   }
+  return true;
 };
 
 // src/commands/configuration-tool.ts
@@ -5909,16 +6148,42 @@ var summarizeAdvisorConfigPatch = (changes, before, persisted) => configKeys.fil
   return `- ${key}: ${previous} → ${next}`;
 }).join(`
 `);
-var automationRiskNotes = (changes, before) => {
+var enabledToolsRiskNote = (sessionScoped, alwaysOn, enabledByAlwaysOn) => {
+  if (sessionScoped && enabledByAlwaysOn) {
+    return "The saved tool preference changes; enabling Always on does not activate this session.";
+  }
+  if (sessionScoped) {
+    return "Advisor tools become available in this session; later session starts remain inactive.";
+  }
+  if (alwaysOn) {
+    return "Advisor tools become available, and saved Always on will activate the flow in future sessions.";
+  }
+  return "Advisor tools become available; this does not activate Always on.";
+};
+var activationRiskNotes = (changes, before) => {
   const notes = [];
-  if (changes.simpleMode === true) {
-    notes.push("Simple mode disables automatic gates, gate blocking, and configured call budgets; voluntary Advisor calls remain available.");
+  const sessionScoped = changes.advisorActivation === "session" || changes.advisorActivation === undefined && before.advisorActivation === "session";
+  if (changes.advisorActivation === "session") {
+    notes.push("The current Advisor on/off state is kept; advisor_config follows it. Every session start, including /reload, starts inactive even when Always on is saved.");
+  }
+  if (changes.advisorActivation === "persistent" || changes.advisorActivation === null) {
+    notes.push("Persistent mode applies the saved Advisor tools preference immediately and makes advisor_config available.");
   }
   if (changes.advisorToolsEnabled === false) {
-    notes.push("Advisor tools will be disabled immediately. advisor_config remains available to re-enable them.");
+    notes.push(sessionScoped ? "Advisor tools, including advisor_config, will be disabled immediately; use /advisor to enable them for this session." : "Advisor tools will be disabled immediately. advisor_config remains available to re-enable them.");
   }
   if (changes.alwaysOn === true) {
-    notes.push("Always on enables automatic activation for future sessions.");
+    notes.push(sessionScoped ? "Always on is saved, but session activation starts inactive." : "Always on enables automatic activation for future sessions.");
+  }
+  if (changes.advisorToolsEnabled === true) {
+    notes.push(enabledToolsRiskNote(sessionScoped, before.alwaysOn === true || changes.alwaysOn === true, changes.alwaysOn === true && before.advisorToolsEnabled === false));
+  }
+  return notes;
+};
+var automationRiskNotes = (changes, before) => {
+  const notes = activationRiskNotes(changes, before);
+  if (changes.simpleMode === true) {
+    notes.push("Simple mode disables automatic gates, gate blocking, and configured call budgets; voluntary Advisor calls remain available.");
   }
   if (changes.advisorPlanGate === true || changes.advisorFailureGate === true || changes.advisorCompletionGate === true || changes.advisorAutoLoopGate === true) {
     notes.push("Automatic gates may request extra Advisor calls; loop-gate failures can block a tool or session under the selected failure policy.");
@@ -5926,18 +6191,24 @@ var automationRiskNotes = (changes, before) => {
   if (changes.gateFailureMode === "block-session" || changes.advisorBlockOnBlocked === true) {
     notes.push("A blocked gate may stop the current session.");
   }
-  if (changes.advisorToolsEnabled === true) {
-    notes.push(before.alwaysOn === true || changes.alwaysOn === true ? "Advisor tools become available, and saved Always on will activate the flow in future sessions." : "Advisor tools become available; this does not activate Always on.");
-  }
   return notes;
 };
-var disclosureRiskNotes = (changes) => {
+var disclosureRiskNotes = (changes, before) => {
   const notes = [];
   if (changes.advisorGitContext === "full") {
     notes.push("Future Advisor requests may include repository patch contents.");
   }
   if (changes.advisorTrackedFileContent === true) {
     notes.push("This enables explicitly requested tracked file contents to be sent to the Advisor.");
+  }
+  if (changes.advisorTrackedFileHandoff === "executor") {
+    notes.push("The Executor will choose which tracked files to attach, and their contents may be sent to the Advisor on any consultation without the Advisor naming them first. Tracked file content consent is still required.");
+  }
+  const trackedFileContent = changes.advisorTrackedFileContent === undefined ? before.advisorTrackedFileContent : changes.advisorTrackedFileContent;
+  const trackedFileHandoff = changes.advisorTrackedFileHandoff === undefined ? before.advisorTrackedFileHandoff : changes.advisorTrackedFileHandoff;
+  const touchesTrackedFiles = changes.advisorTrackedFileContent !== undefined || changes.advisorTrackedFileHandoff !== undefined;
+  if (touchesTrackedFiles && trackedFileHandoff === "executor" && trackedFileContent !== true) {
+    notes.push("Executor tracked file handoff has no effect until Tracked file content is enabled.");
   }
   if (changes.advisorUntrackedContent === true) {
     notes.push("This enables explicitly requested untracked file contents to be sent to the Advisor.");
@@ -5971,7 +6242,7 @@ var advisorConfigRiskNotes = (changes, before, persisted) => [
     ...before,
     alwaysOn: Object.hasOwn(persisted, "alwaysOn") ? persisted.alwaysOn === true : before.alwaysOn
   }),
-  ...disclosureRiskNotes(changes),
+  ...disclosureRiskNotes(changes, before),
   ...costRiskNotes(changes)
 ];
 
@@ -6046,20 +6317,44 @@ var resolveModelChanges = async (ctx, changes, before, persisted, selectModels =
   return selectedModelChanges(changes, selection, persisted);
 };
 
-// src/commands/configuration-tool-runtime.ts
-var applyAdvisorConfigRuntimeSettings = (runtime, ctx, previous) => {
+// src/commands/activation-settings.ts
+var reconcileAdvisorToolsAfterSettings = (runtime, ctx, previous, refreshPersistentTools = true) => {
   const next = getAdvisorSettings();
-  const shouldEnable = next.advisorToolsEnabled ?? true;
-  const toolsAreActive = runtime.pi.getActiveTools().includes("ask_advisor");
-  if (previous.advisorToolsEnabled !== next.advisorToolsEnabled || toolsAreActive !== shouldEnable) {
+  const modeChanged = previous.advisorActivation !== next.advisorActivation;
+  const preferenceChanged = previous.advisorToolsEnabled !== next.advisorToolsEnabled;
+  const sessionScoped = next.advisorActivation === "session";
+  const enabledByAlwaysOn = !previous.alwaysOn && next.alwaysOn && !previous.advisorToolsEnabled && next.advisorToolsEnabled;
+  const persistentOutOfSync = !sessionScoped && runtime.flowEnabled() !== next.advisorToolsEnabled;
+  if (modeChanged || preferenceChanged || !refreshPersistentTools && persistentOutOfSync) {
     runtime.noteAdvisorToolsStateChange();
-    setAdvisorToolsActive(runtime.pi, shouldEnable);
-    if (!shouldEnable) {
-      runtime.resetSameModelNotice();
+  }
+  let enabled = next.advisorToolsEnabled;
+  if (sessionScoped) {
+    if (modeChanged) {
+      runtime.advisorSessionState.sessionToolsEnabled = runtime.flowEnabled();
+    } else if (preferenceChanged && !enabledByAlwaysOn) {
+      runtime.advisorSessionState.sessionToolsEnabled = enabled;
     }
+    enabled = runtime.advisorSessionState.sessionToolsEnabled;
+    setAdvisorToolsActive(runtime.pi, enabled, true);
+  } else {
+    if (modeChanged) {
+      enableAdvisorConfigurationTool(runtime.pi);
+    }
+    if (refreshPersistentTools || modeChanged || preferenceChanged || persistentOutOfSync) {
+      setAdvisorToolsActive(runtime.pi, enabled);
+    }
+  }
+  if (!enabled) {
+    runtime.resetSameModelNotice();
   }
   runtime.updateSameModelNotice(ctx);
   runtime.updateAdvisorUsageStatus(ctx);
+};
+
+// src/commands/configuration-tool-runtime.ts
+var applyAdvisorConfigRuntimeSettings = (runtime, ctx, previous) => {
+  reconcileAdvisorToolsAfterSettings(runtime, ctx, previous, false);
 };
 var cancelledAdvisorConfigResult = (message) => ({
   content: [{ text: message, type: "text" }],
@@ -6143,8 +6438,9 @@ var prepareAdvisorConfigUpdate = async (ctx, input, selectModels) => {
 };
 var appliedAdvisorConfigResult = (prepared, savedPath) => {
   const notices = [];
+  const sessionScoped = prepared.proposed.advisorActivation === "session" || prepared.proposed.advisorActivation === undefined && prepared.beforeSettings.advisorActivation === "session";
   if (Object.hasOwn(prepared.proposed, "alwaysOn") && prepared.proposed.alwaysOn === true) {
-    notices.push("Always on applies to future sessions; this did not start an Advisor call.");
+    notices.push(sessionScoped ? "Always on is saved but session activation starts inactive; this did not start an Advisor call." : "Always on applies to future sessions; this did not start an Advisor call.");
   }
   if (Object.hasOwn(prepared.proposed, "executor")) {
     notices.push(prepared.proposed.executor === null ? "The Executor pin was removed; it now follows the current Pi session model." : "Executor model selection is saved; run /advisor to activate it in this session.");
@@ -6185,6 +6481,11 @@ var savedButNotAppliedResult = (prepared, savedPath, message) => ({
 });
 var applyAdvisorConfigUpdate = (runtime, ctx, prepared, savedPath) => {
   try {
+    if (Object.hasOwn(prepared.proposed, "advisorActivation")) {
+      clearSessionActivationOverrides(ctx);
+    } else {
+      clearSessionActivationOverrides(ctx, SESSION_ACTIVATION_KEYS.filter((key) => Object.hasOwn(prepared.proposed, key)));
+    }
     loadConfig(ctx);
     if (!Object.hasOwn(prepared.proposed, "contextMaxChars") && prepared.before.contextMaxChars !== undefined) {
       setContextMaxCharsRef(prepared.before.contextMaxChars);
@@ -6279,18 +6580,27 @@ var registerAdvisorConfigurationTool = (runtime, dependencies = {}) => {
 // src/commands/lifecycle.ts
 var registerCommandLifecycle = (runtime, activateAdvisor) => {
   runtime.pi.on("session_start", async (_event, ctx) => {
-    runtime.pendingExecutorModelRef = undefined;
+    runtime.noteAdvisorToolsStateChange();
+    runtime.advisorSessionState.sessionToolsEnabled = false;
+    clearSessionActivationOverrides(ctx);
     runtime.resetSameModelNotice();
     try {
       loadConfig(ctx);
+      if (advisorActivationRef === "session") {
+        setAdvisorToolsActive(runtime.pi, false, true);
+        return;
+      }
       if (!advisorToolsEnabledRef) {
         setAdvisorToolsActive(runtime.pi, false);
         runtime.updateSameModelNotice(ctx);
         return;
       }
       if (alwaysOnRef) {
-        setAdvisorToolsActive(runtime.pi, false);
-        await activateAdvisor("", ctx, false);
+        const { toolAvailabilityRevision } = runtime;
+        const activated = await activateAdvisor("", ctx, false);
+        if (!activated && runtime.toolAvailabilityRevision === toolAvailabilityRevision) {
+          setAdvisorToolsActive(runtime.pi, false);
+        }
       } else {
         runtime.updateSameModelNotice(ctx);
       }
@@ -6300,33 +6610,21 @@ var registerCommandLifecycle = (runtime, activateAdvisor) => {
       notify(ctx, `${t("notify.activationFailed.prefix", "Advisor activation failed:")} ${message}`, "error");
     }
   });
+  runtime.pi.on("session_tree", (_event, ctx) => {
+    if (advisorActivationRef === "session") {
+      runtime.noteAdvisorToolsStateChange();
+      setAdvisorToolsActive(runtime.pi, runtime.advisorSessionState.sessionToolsEnabled, true);
+      runtime.updateSameModelNotice(ctx);
+    }
+  });
   runtime.pi.on("model_select", (event, ctx) => {
     if (!runtime.suppressModelSelectionSync) {
       runtime.updateSameModelNotice(ctx, event.model);
     }
-    if (event.source !== "set" || runtime.suppressModelSelectionSync || isMarkedSubagent()) {
-      return;
-    }
-    const selected = `${event.model.provider}/${event.model.id}`;
-    if (!getPersistedModelRefs().executor) {
-      return;
-    }
-    if (!runtime.flowEnabled()) {
-      runtime.pendingExecutorModelRef = selected;
-      return;
-    }
-    runtime.pendingExecutorModelRef = undefined;
-    if (selected === executorRef) {
-      return;
-    }
-    const persisted = getPersistedModelRefs();
-    setExecutorRef(selected);
-    saveConfig(ctx, {
-      persistAdvisor: Boolean(persisted.advisor),
-      persistExecutor: true
-    });
   });
   runtime.pi.on("session_shutdown", (_event, ctx) => {
+    runtime.noteAdvisorToolsStateChange();
+    clearSessionActivationOverrides(ctx);
     if (ctx.hasUI) {
       ctx.ui.setStatus("advisor-usage", undefined);
     }
@@ -6672,12 +6970,44 @@ class ManualAdvisorDialog {
 }
 
 // src/jev/classifier-key-store.ts
-import { chmodSync, readFileSync as readFileSync3, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { readFileSync as readFileSync3, rmSync } from "node:fs";
 import { join as join4 } from "node:path";
 import { getAgentDir as getAgentDir4 } from "@earendil-works/pi-coding-agent";
+
+// src/jev/key-file.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+import {
+  closeSync as closeSync2,
+  openSync as openSync2,
+  renameSync as renameSync2,
+  unlinkSync as unlinkSync2,
+  writeFileSync as writeFileSync2
+} from "node:fs";
+var KEY_FILE_MODE = 384;
+var writeKeyFile = (path, key) => {
+  const temporaryPath = `${path}.${process.pid}.${randomUUID4()}.tmp`;
+  let fileDescriptor;
+  try {
+    fileDescriptor = openSync2(temporaryPath, "wx", KEY_FILE_MODE);
+    writeFileSync2(fileDescriptor, `${key}
+`, "utf-8");
+    closeSync2(fileDescriptor);
+    fileDescriptor = undefined;
+    renameSync2(temporaryPath, path);
+  } catch (error) {
+    if (fileDescriptor !== undefined) {
+      closeSync2(fileDescriptor);
+    }
+    try {
+      unlinkSync2(temporaryPath);
+    } catch {}
+    throw error;
+  }
+};
+
+// src/jev/classifier-key-store.ts
 var JEV_CLASSIFIER_KEY_SERVICE = "pi-advisor-jev-classifier";
 var JEV_CLASSIFIER_KEY_NAME = "classifier-api-key";
-var KEY_FILE_MODE = 384;
 var keyFilePath = () => join4(getAgentDir4(), "jev_classifier_api_key");
 var classifierKeyFailClosed = false;
 var disableJevClassifierKeyForRuntime = () => {
@@ -6697,12 +7027,7 @@ var defaultReadFile = () => {
     return;
   }
 };
-var defaultWriteFile = (key) => {
-  const path = keyFilePath();
-  writeFileSync2(path, `${key}
-`, { mode: KEY_FILE_MODE });
-  chmodSync(path, KEY_FILE_MODE);
-};
+var defaultWriteFile = (key) => writeKeyFile(keyFilePath(), key);
 var readJevClassifierKey = async (deps = {}) => {
   const secrets = deps.secrets === undefined ? runtimeSecrets() : deps.secrets;
   if (secrets) {
@@ -7212,7 +7537,7 @@ var screeningSkipText = (outcome) => outcome.kind === "repeat" && outcome.reatta
 
 // src/commands/manual-consultation.ts
 var startManualConsultation = async (runtime, ctx, question, controller, scoutStatusToken, progress, gitContext) => {
-  const isPrintMode = ctx.mode === "print";
+  const isOneShot = ctx.mode === "print" || ctx.mode === "json";
   progress.phase = "preparing";
   runtime.requestManualRender(ctx);
   if (uiAvailable(ctx)) {
@@ -7293,7 +7618,7 @@ ${markdown}`,
       display: true
     }, {
       deliverAs: "steer",
-      triggerTurn: !isPrintMode
+      triggerTurn: !isOneShot
     });
   } catch (error) {
     if (controller.signal.aborted) {
@@ -7318,7 +7643,7 @@ ${markdown}`,
         text: `**Advisor consultation failed:** ${message}`
       },
       display: true
-    }, { deliverAs: "steer", triggerTurn: !isPrintMode });
+    }, { deliverAs: "steer", triggerTurn: !isOneShot });
     notify(ctx, `${t("manualCmd.consultFailed.prefix", "Advisor consultation failed:")} ${message}`, "error");
     notifyHerdrAdvisorFailure("Advisor consultation failed", message);
   } finally {
@@ -7412,7 +7737,7 @@ var registerManualCommand = (runtime) => {
       runtime.scoutStatus.register(scoutStatusToken);
       runtime.manualConsultations.set(controller, scoutStatusToken);
       runtime.pi.appendEntry?.("advisor-manual-call", { progressId, question });
-      if (ctx.mode === "print") {
+      if (ctx.mode === "print" || ctx.mode === "json") {
         await startManualConsultation(runtime, ctx, question, controller, scoutStatusToken, progress, gitContext);
         return;
       }
@@ -7426,10 +7751,19 @@ var registerManualCommand = (runtime) => {
 };
 
 // src/commands/model-commands.ts
+var MODEL_SETTINGS = [
+  "advisor",
+  "advisorEffort",
+  "advisorFallbackModel",
+  "executor",
+  "executorEffort"
+];
 var registerModelCommands = (runtime) => {
   runtime.pi.registerCommand("advisor", {
     description: "Enable the Executor/Advisor flow and switch to the configured or explicitly selected Executor model; accepts contextMaxChars=N",
-    handler: (args, ctx) => activateAdvisor(runtime, args, ctx)
+    handler: async (args, ctx) => {
+      await activateAdvisor(runtime, args, ctx);
+    }
   });
   runtime.pi.registerCommand("advisor-models", {
     description: "Select and persist the Executor, Advisor, and optional fallback models with reasoning levels",
@@ -7442,7 +7776,7 @@ var registerModelCommands = (runtime) => {
         advisor: persisted.advisor ? advisorRef : "",
         advisorEffort: advisorEffortRef,
         advisorFallbackModel: advisorFallbackModelRef,
-        executor: runtime.pendingExecutorModelRef ?? (persisted.executor ? executorRef : ""),
+        executor: persisted.executor ? executorRef : "",
         executorEffort: executorEffortRef,
         selectAdvisor: true,
         selectExecutor: true
@@ -7455,11 +7789,15 @@ var registerModelCommands = (runtime) => {
       setAdvisorFallbackModelRef(selection.advisorFallbackModel);
       setExecutorEffortRef(selection.executorEffort);
       setAdvisorEffortRef(selection.advisorEffort);
+      const sessionScoped = advisorActivationRef === "session";
       const path = saveConfig(ctx, {
+        forceKeys: sessionScoped ? MODEL_SETTINGS : undefined,
         persistAdvisor: true,
         persistExecutor: true
       });
-      runtime.pendingExecutorModelRef = undefined;
+      if (sessionScoped) {
+        clearSessionActivationOverrides(ctx, MODEL_SETTINGS);
+      }
       runtime.updateSameModelNotice(ctx);
       ctx.ui.notify(`${t("notify.modelsSaved.prefix", "Saved Executor + Advisor configurations to")} ${path}`, "info");
     }
@@ -7794,20 +8132,20 @@ class ManualAdvisorProgressComponent {
   render(width) {
     const box = renderAdvisorCallBox(this.question, this.theme);
     if (this.state.phase === "complete" || this.state.phase === "cancelled") {
-      return box.render(width);
+      return [...box.render(width)];
     }
     const { scout } = this.state;
     const scoutActive = scout?.status === "calling" || scout?.status === "streaming";
     if (scoutActive) {
       renderScoutDetails(box, scout, this.expanded, this.theme);
-      return box.render(width);
+      return [...box.render(width)];
     }
     if (scout?.status === "cancelled") {
-      return box.render(width);
+      return [...box.render(width)];
     }
     if (this.state.phase === "error") {
       box.addChild(new Text4(this.theme.fg("error", this.theme.bold("◆ ADVISOR · FAILED")), 0, 0));
-      return box.render(width);
+      return [...box.render(width)];
     }
     const frame = SPINNER_FRAMES[Math.floor(Date.now() / 80) % SPINNER_FRAMES.length];
     let status = t("manualProgress.working", "Working…");
@@ -7823,7 +8161,7 @@ class ManualAdvisorProgressComponent {
     if (this.state.text) {
       box.addChild(new Markdown2(adviceForDisplay(this.state.text, this.expanded), 0, 0, getMarkdownTheme2()));
     }
-    return box.render(width);
+    return [...box.render(width)];
   }
   invalidate = noop;
 }
@@ -8655,6 +8993,23 @@ var advisorModelWhitelistItem = (settings, modelRefs, keybindings, theme, tui) =
     tui
   })
 });
+var advisorToolsItem = (settings) => ({
+  currentValue: settingValue(settings.advisorToolsEnabled, true),
+  description: settings.advisorActivation === "session" ? t("settings.advisorToolsEnabled.sessionDesc", "Saved preference for persistent mode. Changing it also toggles this session’s Advisor tools.") : t("settings.advisorToolsEnabled.desc", "Allow the model to call the Advisor tools; activation scope determines how long they stay enabled."),
+  id: "advisorToolsEnabled",
+  label: settings.advisorActivation === "session" ? t("settings.advisorToolsEnabled.savedLabel", "Advisor tools (saved)") : t("settings.advisorToolsEnabled.label", "Advisor tools"),
+  values: TOGGLE_VALUES
+});
+var trackedFileHandoffItem = (settings) => {
+  const mode = settings.trackedFileHandoff ?? "advisor-named";
+  return {
+    currentValue: mode,
+    description: t("settings.trackedFileHandoff.desc", "When the Executor may attach tracked files: only after the Advisor names them, or on any consultation. Requires Tracked file content."),
+    id: "trackedFileHandoff",
+    label: t("settings.trackedFileHandoff.label", "Tracked file handoff"),
+    values: withCurrentValue(mode, ["advisor-named", "executor"])
+  };
+};
 var createSettingsItems = ({
   effortLevels,
   fallbackModel,
@@ -8677,12 +9032,13 @@ var createSettingsItems = ({
       values: presets.map((preset) => preset.label)
     },
     {
-      currentValue: settingValue(settings.advisorToolsEnabled, true),
-      description: t("settings.advisorToolsEnabled.desc", "Allow the model to call the Advisor tools; /advisor-off disables them across sessions."),
-      id: "advisorToolsEnabled",
-      label: t("settings.advisorToolsEnabled.label", "Advisor tools"),
-      values: TOGGLE_VALUES
+      currentValue: settings.advisorActivation ?? "persistent",
+      description: t("settings.advisorActivation.desc", "Choose persistent activation or start inactive at each session start, including /reload."),
+      id: "advisorActivation",
+      label: t("settings.advisorActivation.label", "Advisor activation"),
+      values: ["persistent", "session"]
     },
+    advisorToolsItem(settings),
     {
       currentValue: settingValue(settings.simpleMode, false),
       description: t("settings.simpleMode.desc", "Keep enabled Advisor tools available on demand without automatic gates or blocks."),
@@ -8808,7 +9164,7 @@ var createSettingsItems = ({
       title: t("settings.toolPolicies.label", "Tool disclosure policies"),
       tui
     })
-  }, toggle("trackedFileContent", t("settings.trackedFileContent.label", "Tracked file content"), t("settings.trackedFileContent.desc", "Allow tracked file contents to be sent with Advisor context."), settings.trackedFileContent, false), toggle("untrackedContent", t("settings.untrackedContent.label", "Untracked file content"), t("settings.untrackedContent.desc", "Allow untracked file contents to be sent with Advisor context."), settings.untrackedContent, false), toggle("outcomeLogging", t("settings.outcomeLogging.label", "Outcome logging (global)"), t("settings.outcomeLogging.desc", "Allow anonymized Advisor outcomes to be logged globally."), settings.outcomeLogging, false), ...jevItems(settings, theme, tui, {
+  }, toggle("trackedFileContent", t("settings.trackedFileContent.label", "Tracked file content"), t("settings.trackedFileContent.desc", "Allow tracked file contents to be sent with Advisor context."), settings.trackedFileContent, false), trackedFileHandoffItem(settings), toggle("untrackedContent", t("settings.untrackedContent.label", "Untracked file content"), t("settings.untrackedContent.desc", "Allow untracked file contents to be sent with Advisor context."), settings.untrackedContent, false), toggle("outcomeLogging", t("settings.outcomeLogging.label", "Outcome logging (global)"), t("settings.outcomeLogging.desc", "Allow anonymized Advisor outcomes to be logged globally."), settings.outcomeLogging, false), ...jevItems(settings, theme, tui, {
     jevClassifierRegistry,
     jevKeyDeps,
     onJevFilter,
@@ -8829,7 +9185,7 @@ class SettingsListAdapter {
     this.list.invalidate();
   }
   render(width) {
-    return this.list.render(width);
+    return [...this.list.render(width)];
   }
   handleInput(keyData) {
     this.list.handleInput(keyData);
@@ -8915,6 +9271,10 @@ var parseModelWhitelist = (value) => [
 ];
 var applyModeMutation = (settings, id, value) => {
   switch (id) {
+    case "advisorActivation": {
+      settings.advisorActivation = value === "session" ? "session" : "persistent";
+      return true;
+    }
     case "advisorToolsEnabled": {
       settings.advisorToolsEnabled = value === "On";
       if (!settings.advisorToolsEnabled) {
@@ -8978,6 +9338,10 @@ var applyCoreMutation = (settings, id, value, presets) => {
     }
     case "gitContext": {
       settings.gitContext = value;
+      return true;
+    }
+    case "trackedFileHandoff": {
+      settings.trackedFileHandoff = value === "executor" ? "executor" : "advisor-named";
       return true;
     }
     default: {
@@ -9237,7 +9601,7 @@ class AdvisorSettingsSelector {
       showUsageDetails: this.settings.showUsageDetails ?? true,
       toolPolicies: { ...this.settings.toolPolicies }
     });
-    if (id === "context" || id === "simpleMode" || id === "customRule" || id === "modelWhitelist" || id === "toolPolicies") {
+    if (id === "context" || id === "advisorActivation" || id === "simpleMode" || id === "customRule" || id === "modelWhitelist" || id === "toolPolicies") {
       this.settingsList = this.createSettingsList(id);
     }
   }
@@ -9266,6 +9630,7 @@ var applySessionSettings = (settings) => {
   setShowUsageDetailsRef(settings.showUsageDetails ?? true);
   setShowUsageFooterRef(settings.showUsageFooter ?? false);
   setSimpleModeRef(settings.simpleMode ?? false);
+  setAdvisorActivationRef(settings.advisorActivation ?? "persistent");
   setAdvisorToolsEnabledRef(settings.advisorToolsEnabled ?? true);
   setAlwaysOnRef(settings.alwaysOn ?? false);
   setAdvisorFailureModeRef(settings.failureMode ?? "block-session");
@@ -9291,6 +9656,7 @@ var applyDisclosureSettings = (settings) => {
   setAdvisorToolPoliciesRef(settings.toolPolicies ?? {});
   setAdvisorAgentsMdContextRef(settings.agentsMdContext ?? true);
   setAdvisorTrackedFileContentRef(settings.trackedFileContent ?? false);
+  setAdvisorTrackedFileHandoffRef(settings.trackedFileHandoff ?? "advisor-named");
   setAdvisorUntrackedContentRef(settings.untrackedContent ?? false);
   setAdvisorOutcomeLoggingRef(settings.outcomeLogging ?? false);
 };
@@ -9308,8 +9674,27 @@ var saveAdvisorSettings = (ctx, settings, options = {}) => {
       persistAdvisor: Boolean(persisted.advisor),
       persistExecutor: Boolean(persisted.executor)
     });
-    if (!options.skipOutcomeLogging) {
+    if (!options.skipOutcomeLogging && (settings.outcomeLogging ?? false) !== previous.outcomeLogging) {
       saveGlobalOutcomeLogging(settings.outcomeLogging ?? false);
+    }
+    if (previous.advisorActivation === "session") {
+      const next = getAdvisorSettings();
+      const changed = [];
+      if (previous.contextMaxChars !== next.contextMaxChars) {
+        changed.push("contextMaxChars");
+      }
+      if (previous.effort !== next.effort) {
+        changed.push("advisorEffort");
+      }
+      if (previous.fallbackModel !== next.fallbackModel) {
+        changed.push("advisorFallbackModel");
+      }
+      if (next.advisorActivation === "persistent") {
+        clearSessionActivationOverrides(ctx);
+        loadConfig(ctx);
+      } else {
+        clearSessionActivationOverrides(ctx, changed);
+      }
     }
   } catch (error) {
     applyAdvisorSettings(previous);
@@ -9319,6 +9704,7 @@ var saveAdvisorSettings = (ctx, settings, options = {}) => {
 
 // src/commands/settings-commands.ts
 var persistJevSettings = (ctx, settings, runtime) => {
+  const previous = getAdvisorSettings();
   try {
     saveAdvisorSettings(ctx, settings, { skipOutcomeLogging: true });
   } catch (error) {
@@ -9327,9 +9713,7 @@ var persistJevSettings = (ctx, settings, runtime) => {
     return false;
   }
   try {
-    setAdvisorToolsActive(runtime.pi, settings.advisorToolsEnabled ?? true);
-    runtime.updateSameModelNotice(ctx);
-    runtime.updateAdvisorUsageStatus(ctx);
+    reconcileAdvisorToolsAfterSettings(runtime, ctx, previous);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     ctx.ui.notify(`${t("settingsCmd.refreshFailed.prefix", "Advisor settings were saved, but the status refresh failed:")} ${message}`, "warning");
@@ -9357,23 +9741,18 @@ var registerSettingsCommands = (runtime) => {
         modelRefs: getConfiguredModelRefs(ctx),
         onCancel: () => done(undefined),
         onChange: (settings) => {
-          const toolsWereEnabled = getAdvisorSettings().advisorToolsEnabled ?? true;
-          const toolsEnabled = settings.advisorToolsEnabled ?? true;
+          const previous = getAdvisorSettings();
           try {
             saveAdvisorSettings(ctx, settings);
-            if (toolsWereEnabled !== toolsEnabled) {
-              runtime.noteAdvisorToolsStateChange();
-            }
-            setAdvisorToolsActive(runtime.pi, toolsEnabled);
-            runtime.updateSameModelNotice(ctx);
-            runtime.updateAdvisorUsageStatus(ctx);
+            reconcileAdvisorToolsAfterSettings(runtime, ctx, previous);
           } catch (error) {
-            const toolsDisabled = toolsWereEnabled && settings.advisorToolsEnabled === false;
+            const toolsDisabled = previous.advisorToolsEnabled && settings.advisorToolsEnabled === false;
             if (toolsDisabled) {
               runtime.noteAdvisorToolsStateChange();
               setAdvisorToolsEnabledRef(false);
               setAlwaysOnRef(false);
-              setAdvisorToolsActive(runtime.pi, false);
+              runtime.advisorSessionState.sessionToolsEnabled = false;
+              setAdvisorToolsActive(runtime.pi, false, previous.advisorActivation === "session");
               runtime.resetSameModelNotice();
             }
             const message = error instanceof Error ? error.message : String(error);
@@ -9389,10 +9768,11 @@ var registerSettingsCommands = (runtime) => {
     }
   });
   runtime.pi.registerCommand("advisor-off", {
-    description: "Disable model-facing Advisor tools across sessions; keep the current model",
+    description: "Disable Advisor tools; keep the current model",
     handler: (_args, ctx) => {
       runtime.noteAdvisorToolsStateChange();
-      setAdvisorToolsActive(runtime.pi, false);
+      runtime.advisorSessionState.sessionToolsEnabled = false;
+      setAdvisorToolsActive(runtime.pi, false, advisorActivationRef === "session");
       runtime.resetSameModelNotice();
       try {
         loadConfig(ctx);
@@ -9401,6 +9781,11 @@ var registerSettingsCommands = (runtime) => {
         setAlwaysOnRef(false);
         const message = error instanceof Error ? error.message : String(error);
         notify(ctx, `${t("settingsCmd.offReloadFailed.prefix", "Advisor tools disabled for this session, but configuration could not be reloaded:")} ${message}`, "error");
+        return Promise.resolve();
+      }
+      if (advisorActivationRef === "session") {
+        setAdvisorToolsActive(runtime.pi, false, true);
+        notify(ctx, t("settingsCmd.off.session", "Advisor tools disabled for this session. Current model unchanged."), "info");
         return Promise.resolve();
       }
       const wasAlwaysOn = alwaysOnRef;
@@ -9438,6 +9823,9 @@ var registerCommands = (pi, dependencies = {}) => {
   registerAdvisorConfigurationTool(runtime);
 };
 
+// src/tools/session-availability.ts
+var advisorToolsAllowed = (session) => advisorActivationRef === "session" ? session.sessionToolsEnabled : advisorToolsEnabledRef;
+
 // src/tools/budget-feedback.ts
 var advisorBudgetMessage = (session) => {
   const simple = isSimpleMode();
@@ -9462,7 +9850,7 @@ var advisorBudgetUpdate = (event, ctx, pi, session) => {
   } catch {
     return;
   }
-  if (!advisorToolsEnabledRef || !advisorModelIsAllowed(ctx)) {
+  if (!advisorToolsAllowed(session) || !advisorModelIsAllowed(ctx)) {
     return;
   }
   const message = advisorBudgetMessage(session);
@@ -9471,7 +9859,10 @@ var advisorBudgetUpdate = (event, ctx, pi, session) => {
     return;
   }
   return {
-    entries: [{ ...message, type: "custom_message" }]
+    entries: [
+      ...event.entries ?? [],
+      { ...message, type: "custom_message" }
+    ]
   };
 };
 
@@ -9865,8 +10256,12 @@ var claimTrackedHandoff = (session, includeTrackedFiles) => {
   if (!includeTrackedFiles?.length) {
     return;
   }
-  if (!getAdvisorSettings().trackedFileContent) {
+  const settings = getAdvisorSettings();
+  if (!settings.trackedFileContent) {
     throw new Error("Tracked file attachments are disabled: enable the global advisorTrackedFileContent setting (Tracked file content in /advisor-settings) and retry.");
+  }
+  if (settings.trackedFileHandoff === "executor") {
+    return;
   }
   if (!session.claimTrackedFiles(includeTrackedFiles)) {
     throw new Error("Tracked file handoff requires a prior Advisor response that explicitly names every requested path and is consumed once.");
@@ -9881,7 +10276,7 @@ var registerAskAdvisorTool = ({
   session
 }) => {
   pi.registerTool({
-    description: "Consult the on-demand Advisor model for strategic guidance. Call with an empty object for a contextual review; attach an optional draft for concrete plan or completion review. Use followUpTo with a new question to continue one cached consultation without rebuilding its redacted context. If the Advisor explicitly names a missing file, you may make a sequential fresh consultation with includeTrackedFiles when enabled and relevant. In Pi Codemode, gather and filter deterministic tool results first, then call tools.ask_advisor. Nested results are not automatically reconstructed: pass only permitted, concise summaries in draft (untrusted, capped at 8 KiB, not independently verified). Draft does not inherit source-tool disclosure policies; use gitContext for patches within the user's allowance.",
+    description: "Consult the on-demand Advisor model for strategic guidance. Call with an empty object for a contextual review; attach an optional draft for concrete plan or completion review. Use followUpTo with a new question to continue one cached consultation without rebuilding its redacted context. Attach tracked files with includeTrackedFiles only after the Advisor names them, unless the Advisor invocation settings explicitly allow attaching them earlier; it requires global advisorTrackedFileContent consent and sends file contents as untrusted data. In Pi Codemode, gather and filter deterministic tool results first, then call tools.ask_advisor. Nested results are not automatically reconstructed: pass only permitted, concise summaries in draft (untrusted, capped at 8 KiB, not independently verified). Draft does not inherit source-tool disclosure policies; use gitContext for patches within the user's allowance.",
     async execute(_id, params, signal, onUpdate, ctx) {
       let followUp;
       try {
@@ -10095,7 +10490,7 @@ ${result.markdown}`,
         description: "How much of the working tree to include. Use full when the review depends on the exact code changes, such as a completion review. Use summary for changed file names only, or none when the question is not about the current changes. The user's configured allowance is the ceiling and a larger request is narrowed to it."
       })),
       includeTrackedFiles: Type3.Optional(Type3.Array(Type3.String({
-        description: "Exact tracked repository-relative files to attach after the Advisor explicitly names a file it cannot review. Requires global advisorTrackedFileContent consent; current working-tree contents are sent as untrusted data."
+        description: "Exact tracked repository-relative files to attach. By default only files the latest Advisor answer names are accepted, unless the Advisor invocation settings explicitly allow earlier attachment. Requires global advisorTrackedFileContent consent; current working-tree contents are sent as untrusted data."
       }))),
       includeUntracked: Type3.Optional(Type3.Array(Type3.String({
         description: "Exact new repository-relative files to include only when user configuration allows it."
@@ -10105,7 +10500,7 @@ ${result.markdown}`,
       }))
     }),
     promptGuidelines: [
-      "Call ask_advisor with an empty object for general consultation. For a plan or completion review, include a concise draft naming work, validation, and remaining risks; its claims are not evidence. To drill into an existing answer, pass its adviceId as followUpTo with a new question and no draft, Git context, or attachments. If the Advisor explicitly says it cannot review a specifically named file, you may make a sequential follow-up call with includeTrackedFiles when the file is relevant, permitted, and worth the shared call budget; do not infer paths or retry automatically."
+      "Call ask_advisor with an empty object for general consultation. For a plan or completion review, include a concise draft naming work, validation, and remaining risks; its claims are not evidence. To drill into an existing answer, pass its adviceId as followUpTo with a new question and no draft, Git context, or attachments. Attach tracked files with includeTrackedFiles only after the Advisor names them, unless the Advisor invocation settings explicitly allow attaching them earlier; use exact repository-relative paths that are relevant and permitted, and do not guess paths."
     ],
     promptSnippet: "Consult the Advisor using its existing context; attach a draft for plan or completion review",
     renderCall(args, theme) {
@@ -10294,7 +10689,7 @@ var registerToolLifecycle = ({
       return;
     }
     loadConfig(ctx);
-    if (!advisorToolsEnabledRef || !advisorModelAccess(ctx).allowed || sameModelAdvisorDisabled(ctx)) {
+    if (!advisorToolsAllowed(session) || !advisorModelAccess(ctx).allowed || sameModelAdvisorDisabled(ctx)) {
       return;
     }
     const guidelines = advisorInvocationGuidelines();
@@ -10328,20 +10723,20 @@ ${guidelines.map((rule) => `- ${rule}`).join(`
         reason: session.blockedReason ?? "Advisor session is blocked."
       };
     }
-    const isAdvisorTool = event.toolName === "ask_advisor" || event.toolName === "record_advisor_outcome";
-    if (isAdvisorTool && !advisorToolsEnabledRef) {
+    const isAdvisorTool = event.toolName === "ask_advisor" || event.toolName === "record_advisor_outcome" || event.toolName === "advisor_config" && advisorActivationRef === "session";
+    if (isAdvisorTool && !advisorToolsAllowed(session)) {
       return {
         block: true,
         reason: "Advisor tools are disabled. Enable them in /advisor-settings or run /advisor."
       };
     }
-    if (!pi.getActiveTools().includes("ask_advisor")) {
+    if (!pi.getActiveTools().includes("ask_advisor") || advisorActivationRef === "session" && !session.sessionToolsEnabled) {
       return;
     }
     if (!loadConfigOrSkipGating(ctx)) {
       return;
     }
-    if (isAdvisorTool && !advisorToolsEnabledRef) {
+    if (isAdvisorTool && !advisorToolsAllowed(session)) {
       return {
         block: true,
         reason: "Advisor tools are disabled. Enable them in /advisor-settings or run /advisor."
@@ -10541,7 +10936,10 @@ var registerAdvisorTool = (pi, session = sessionStateFor(pi), dependencies = {})
   registerAskAdvisorTool(registration);
   registerOutcomeTool(registration);
   const turnGate = {
-    activeTools: () => pi.getActiveTools(),
+    activeTools: () => {
+      const active = pi.getActiveTools();
+      return advisorActivationRef === "session" && !session.sessionToolsEnabled ? active.filter((name) => name !== "ask_advisor") : active;
+    },
     consult: registration.consult,
     herdrActivity: registration.herdrActivity,
     send: (message) => pi.sendMessage(message, { deliverAs: "steer" }),
@@ -10565,6 +10963,7 @@ try {
   loader.registerLocalesFromDir(I18N_NAMESPACE, new URL("../", import.meta.url).href, { label: "pi-advisor" });
 } catch {}
 function registerPiAdvisor(pi) {
+  setLivePiSettings(() => pi.getSettings?.());
   const sessionState = new AdvisorSessionState;
   const scoutStatus = new ScoutStatusManager;
   const herdrActivity = herdrAdvisorActivity.createScope();

@@ -7,21 +7,25 @@ import {
   isMarkedSubagent,
 } from "../child-session.ts";
 import { parseArgs } from "../config/args.ts";
+import { rememberSessionActivationOverrides } from "../config/session-overrides.ts";
 import {
+  advisorActivationRef,
   advisorEffortRef,
+  advisorFallbackModelRef,
   advisorRef,
   advisorToolsEnabledRef,
   contextMaxCharsRef,
   executorEffortRef,
   executorRef,
   setAdvisorEffortRef,
+  setAdvisorFallbackModelRef,
   setAdvisorRef,
   setAdvisorToolsEnabledRef,
   setContextMaxCharsRef,
   setExecutorEffortRef,
   setExecutorRef,
 } from "../config/state.ts";
-import { saveConfig } from "../config/storage.ts";
+import { rebaseConfigBaseline, saveConfig } from "../config/storage.ts";
 import { t } from "../i18n.ts";
 import { hasUsableModelAuth } from "../model-auth.ts";
 import { sameModelAdvisorDisabled } from "../tools/model-access.ts";
@@ -91,7 +95,9 @@ const resolveActivationModels = async (
     };
   }
 
-  return {};
+  return {
+    switchedExecutor: Boolean(executor) && !isMarkedSubagent(),
+  };
 };
 
 const restoreActivationRefsIfCurrent = (
@@ -106,16 +112,47 @@ const restoreActivationRefsIfCurrent = (
 const liveRefSnapshot = () => ({
   advisor: advisorRef,
   advisorEffort: advisorEffortRef,
+  advisorFallbackModel: advisorFallbackModelRef,
   contextMaxChars: contextMaxCharsRef,
   executor: executorRef,
   executorEffort: executorEffortRef,
 });
 
-const persistSuccessfulActivation = (
+const restoreActivationRefs = (
+  previous: ReturnType<typeof liveRefSnapshot>,
+  attempted: ReturnType<typeof liveRefSnapshot>
+) => {
+  if (advisorRef === attempted.advisor) {
+    setAdvisorRef(previous.advisor);
+  }
+
+  if (advisorEffortRef === attempted.advisorEffort) {
+    setAdvisorEffortRef(previous.advisorEffort);
+  }
+
+  if (advisorFallbackModelRef === attempted.advisorFallbackModel) {
+    setAdvisorFallbackModelRef(previous.advisorFallbackModel);
+  }
+
+  if (contextMaxCharsRef === attempted.contextMaxChars) {
+    setContextMaxCharsRef(previous.contextMaxChars);
+  }
+
+  if (executorRef === attempted.executor) {
+    setExecutorRef(previous.executor);
+  }
+
+  if (executorEffortRef === attempted.executorEffort) {
+    setExecutorEffortRef(previous.executorEffort);
+  }
+};
+
+const persistSuccessfulActivation = async (
   ctx: ExtensionContext,
   shouldSave: boolean,
   reenableTools: boolean,
-  restoreRefs: () => void
+  restoreRefs: () => void,
+  restoreHostModel: () => Promise<boolean>
 ) => {
   if (!shouldSave) {
     return true;
@@ -125,11 +162,13 @@ const persistSuccessfulActivation = (
     saveConfig(ctx, { persistAdvisor: true, persistExecutor: true });
   } catch (saveError) {
     if (!reenableTools) {
+      await restoreHostModel();
       throw saveError;
     }
 
     setAdvisorToolsEnabledRef(false);
     restoreRefs();
+    await restoreHostModel();
 
     const message =
       saveError instanceof Error ? saveError.message : String(saveError);
@@ -149,14 +188,35 @@ const persistSuccessfulActivation = (
   return true;
 };
 
+const announceActivation = (
+  ctx: ExtensionContext,
+  activeModel: { id: string; provider: string } | undefined
+) => {
+  const activeExecutorRef = effectiveExecutorRef(ctx);
+  const activeExecutorEffort = effectiveExecutorEffort(ctx);
+
+  notify(
+    ctx,
+    `${t(
+      "activation.explanation",
+      "The Advisor is a second-opinion model that reviews the Executor's context and returns risks, alternatives, and verification steps without changing files or running tools."
+    )}\n\n${t("activation.flow", "Advisor flow")} ${
+      sameModelAdvisorDisabled(ctx, activeModel)
+        ? t("activation.flowConfigured", "configured")
+        : t("activation.flowReady", "ready")
+    } — Executor: ${activeExecutorRef} (thinking: ${activeExecutorEffort || "default"}) · Advisor: ${advisorRef} (thinking: ${advisorEffortRef || "default"})`,
+    "info"
+  );
+};
+
 export const activateAdvisor = async (
   runtime: CommandRuntime,
   args: string,
   ctx: ExtensionContext,
   announce = true
-) => {
+): Promise<boolean> => {
   if (!loadCommandConfig(ctx)) {
-    return;
+    return false;
   }
 
   const { toolAvailabilityRevision } = runtime;
@@ -164,39 +224,10 @@ export const activateAdvisor = async (
   const canContinue = () =>
     runtime.toolAvailabilityRevision === toolAvailabilityRevision;
 
-  const previous = {
-    advisor: advisorRef,
-    advisorEffort: advisorEffortRef,
-    contextMaxChars: contextMaxCharsRef,
-    executor: executorRef,
-    executorEffort: executorEffortRef,
-  };
+  const previous = liveRefSnapshot();
 
-  const liveSnapshot = liveRefSnapshot;
-
-  // Restores only refs this activation still owns. A concurrent settings
-  // save that replaced a ref keeps its newer value.
-  const restoreRefs = (attempted: ReturnType<typeof liveSnapshot>) => {
-    if (advisorRef === attempted.advisor) {
-      setAdvisorRef(previous.advisor);
-    }
-
-    if (advisorEffortRef === attempted.advisorEffort) {
-      setAdvisorEffortRef(previous.advisorEffort);
-    }
-
-    if (contextMaxCharsRef === attempted.contextMaxChars) {
-      setContextMaxCharsRef(previous.contextMaxChars);
-    }
-
-    if (executorRef === attempted.executor) {
-      setExecutorRef(previous.executor);
-    }
-
-    if (executorEffortRef === attempted.executorEffort) {
-      setExecutorEffortRef(previous.executorEffort);
-    }
-  };
+  const restoreRefs = (attempted: ReturnType<typeof liveRefSnapshot>) =>
+    restoreActivationRefs(previous, attempted);
 
   let attempted = liveRefSnapshot();
   const executorOverride = hasExecutorOverride(args);
@@ -208,76 +239,88 @@ export const activateAdvisor = async (
     restoreRefs(attempted);
     notify(ctx, argumentError, "error");
 
-    return;
+    return false;
   }
+
+  // parseArgs mutates the refs; refresh so a later failure rolls them back.
+  attempted = liveRefSnapshot();
 
   const prepared = await prepareActivationModels(
     runtime,
     ctx,
     announce,
     executorOverride,
-    advisorOverride
+    advisorOverride,
+    canContinue
   );
 
   if (!prepared) {
     attempted = liveRefSnapshot();
     restoreActivationRefsIfCurrent(canContinue, () => restoreRefs(attempted));
 
-    return;
+    return false;
   }
 
-  const { cancelled, error } = await resolveActivationModels(
+  const entryModel = ctx.model;
+
+  const { cancelled, error, switchedExecutor } = await resolveActivationModels(
     runtime,
     ctx,
     canContinue
   );
 
   if (cancelled || !canContinue()) {
-    return;
+    return false;
   }
 
   if (error) {
     restoreRefs(attempted);
     notify(ctx, error, "error");
 
-    return;
+    return false;
   }
 
-  // parseArgs, model picking, and an inactive `/model` selection only mutate
-  // in-memory refs. Persist them once both models are known and authenticated,
-  // so an unusable model reference is never written to the configuration.
-  const reenableTools = !advisorToolsEnabledRef;
+  // Persist model changes only after both models are known and authenticated.
+  const sessionScoped = advisorActivationRef === "session";
+  const reenableTools = !sessionScoped && !advisorToolsEnabledRef;
 
   if (reenableTools) {
     setAdvisorToolsEnabledRef(true);
   }
 
-  const shouldSave = Boolean(
-    args.trim() ||
-    prepared.pickedModels ||
-    prepared.pendingExecutor ||
-    reenableTools
-  );
+  const shouldSave =
+    !sessionScoped &&
+    Boolean(args.trim() || prepared.pickedModels || reenableTools);
+
+  const restoreHostModel = () =>
+    switchedExecutor && entryModel
+      ? runtime.setExecutorModel(entryModel)
+      : Promise.resolve(false);
 
   if (
-    !persistSuccessfulActivation(ctx, shouldSave, reenableTools, () =>
-      restoreRefs(liveRefSnapshot())
-    )
+    !(await persistSuccessfulActivation(
+      ctx,
+      shouldSave,
+      reenableTools,
+      () => restoreRefs(liveRefSnapshot()),
+      restoreHostModel
+    ))
   ) {
-    return;
+    return false;
   }
-
-  // A successful activation has committed the effective Executor. Do not let
-  // an older inactive selection override an explicit activation argument on a
-  // later attempt.
-  runtime.pendingExecutorModelRef = undefined;
 
   if (executorEffortRef && !isMarkedSubagent()) {
     // SAFETY: executorEffortRef is operator-configured and trusted to name a ThinkingLevel.
     runtime.pi.setThinkingLevel(executorEffortRef as ThinkingLevel);
   }
 
-  setAdvisorToolsActive(runtime.pi, true);
+  if (sessionScoped) {
+    rememberSessionActivationOverrides(ctx, previous, liveRefSnapshot());
+    rebaseConfigBaseline();
+    runtime.advisorSessionState.sessionToolsEnabled = true;
+  }
+
+  setAdvisorToolsActive(runtime.pi, true, sessionScoped);
 
   const activeModel = followsSessionExecutor()
     ? ctx.model
@@ -286,19 +329,8 @@ export const activateAdvisor = async (
   runtime.updateSameModelNotice(ctx, activeModel);
 
   if (announce) {
-    const activeExecutorRef = effectiveExecutorRef(ctx);
-    const activeExecutorEffort = effectiveExecutorEffort(ctx);
-    notify(
-      ctx,
-      `${t(
-        "activation.explanation",
-        "The Advisor is a second-opinion model that reviews the Executor's context and returns risks, alternatives, and verification steps without changing files or running tools."
-      )}\n\n${t("activation.flow", "Advisor flow")} ${
-        sameModelAdvisorDisabled(ctx, activeModel)
-          ? t("activation.flowConfigured", "configured")
-          : t("activation.flowReady", "ready")
-      } — Executor: ${activeExecutorRef} (thinking: ${activeExecutorEffort || "default"}) · Advisor: ${advisorRef} (thinking: ${advisorEffortRef || "default"})`,
-      "info"
-    );
+    announceActivation(ctx, activeModel);
   }
+
+  return true;
 };

@@ -78,19 +78,29 @@ Reload Pi after installing. The package also installs the `pi-advisor-flow` skil
 /advisor-stats      # Show retained outcome adoption and validation stats
 ```
 
-The Executor is whichever model your Pi session is using; `/advisor` never switches it unless you pin one with `executor=` or `/advisor-models`. On first use, or whenever the saved Advisor is unavailable, `/advisor` opens the available-model picker; it never silently chooses an unconfigured Advisor. Pi virtual models can be selected as Advisors; Pi routes each request to a physical model and resolves that model's credentials. They require a Pi runtime with `modelRegistry.streamSimple`; on older runtimes, the request explains how to upgrade or select a physical Advisor model. If the active Executor and Advisor use the same provider/model, calls and automatic gates are skipped with a notice; switching either model resumes consultations. Turn off **Disable same-model Advisor** in `/advisor-settings` (or set `"advisorDisableSameModel": false` globally) if you intentionally want a higher-effort review from that same model. You can also enable the flow and select both models at once:
+The Executor is whichever model your Pi session is using unless you pin one with `executor=` or `/advisor-models`. Changing the active model with `/model` or model cycling does not change the saved Executor; use `/advisor-models` or an explicit `/advisor executor=...` to change that configuration. On first use, or whenever the saved Advisor is unavailable, `/advisor` opens the available-model picker; it never silently chooses an unconfigured Advisor. Pi virtual models can be selected as Advisors; Pi routes each request to a physical model and resolves that model's credentials. They require a Pi runtime with `modelRegistry.streamSimple`; on older runtimes, the request explains how to upgrade or select a physical Advisor model. If the active Executor and Advisor use the same provider/model, calls and automatic gates are skipped with a notice; switching either model resumes consultations. Turn off **Disable same-model Advisor** in `/advisor-settings` (or set `"advisorDisableSameModel": false` globally) if you intentionally want a higher-effort review from that same model. You can also enable the flow and select both models at once:
 
 ```text
 /advisor executor=openai-codex/gpt-5.6-luna advisor=openai-codex/gpt-5.6-sol
 ```
 
-From the Executor, `ask_advisor({})` requests a general review. A targeted `question` or concise `draft` can focus the review on a particular decision. Advisor log feedback is off by default; enable **Advisor log feedback** in `/advisor-settings` to include budget and Scout status messages in session logs. Actual Advisor call and result messages remain visible either way, and call limits and enforcement are unchanged. `/advisor-settings` can restrict this tool and every automatic Advisor gate to a whitelist of exact `provider/model` Executor references; an empty whitelist preserves the default of allowing every model.
+From the Executor, `ask_advisor({})` requests a general review. A targeted `question` or concise `draft` can focus the review on a particular decision. Advisor log feedback is off by default; enable **Advisor log feedback** in `/advisor-settings` to include budget and Scout status messages in session logs. Budget feedback preserves session entries proposed by other extensions. Actual Advisor call and result messages remain visible either way, and call limits and enforcement are unchanged. `/advisor-settings` can restrict this tool and every automatic Advisor gate to a whitelist of exact `provider/model` Executor references; an empty whitelist preserves the default of allowing every model.
+
+With **Always on**, successful automatic activation leaves already-active Advisor tools in place, so Pi can still restore deferred tools when they become available. If automatic activation fails, the Advisor tools are disabled.
 
 In the Settings, enable Simple Mode for a quick start.
 
 ![Pi Advisor Settings Panel](https://raw.githubusercontent.com/philipbrembeck/pi-advisor/refs/heads/main/assets/settings.png)
 
 Unknown fields in `advisor.json` are preserved for forward compatibility and reported as non-blocking warnings. Invalid recognized values fail their own Advisor call with a clear message instead of blocking every tool call.
+
+### Session-only activation
+
+Set **Advisor activation** to `session` in `/advisor-settings`, or add `"advisorActivation": "session"` to the global `advisor.json`. Each session start, including `/reload`, starts with `ask_advisor`, `record_advisor_outcome`, and `advisor_config` inactive. `/advisor` enables them for the current session; `/advisor-off` disables them again. Neither command writes `advisor.json` in this mode.
+
+Session mode starts inactive even if `alwaysOn` was saved as `true`; it does not change that saved setting. Model choices and arguments supplied to `/advisor` stay in memory for the session. Use `/advisor-models` to save model choices explicitly. `/advisor-manual` and `/advisor-settings` remain available while the tools are off. This mode also frees Codemode's tool-declaration budget until Advisor is enabled.
+
+The default, `"advisorActivation": "persistent"`, keeps the existing cross-session behavior. Switching to session mode keeps the current Advisor on/off state until the next session start. Switching back to persistent mode immediately applies the saved tool preference.
 
 ## Pi Codemode
 
@@ -141,14 +151,14 @@ Successful calls return an opaque `adviceId`. If global outcome logging is enabl
 
 ## Commands
 
-| Command                   | What it does                                                                           |
-| ------------------------- | -------------------------------------------------------------------------------------- |
-| `/advisor`                | Enable the flow; choose available models when needed.                                  |
-| `/advisor-manual [focus]` | Ask for an immediate second opinion.                                                   |
-| `/advisor-models`         | Choose the Executor, Advisor, and optional fallback models.                            |
-| `/advisor-settings`       | Configure behavior, models, context, privacy, and limits.                              |
-| `/advisor-stats`          | Show retained outcome adoption and validation stats.                                   |
-| `/advisor-off`            | Disable model-facing Advisor tools across sessions and turn off persistent activation. |
+| Command                   | What it does                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------------------- |
+| `/advisor`                | Enable the flow; choose available models when needed.                                       |
+| `/advisor-manual [focus]` | Ask for an immediate second opinion.                                                        |
+| `/advisor-models`         | Choose the Executor, Advisor, and optional fallback models.                                 |
+| `/advisor-settings`       | Configure behavior, models, context, privacy, and limits.                                   |
+| `/advisor-stats`          | Show retained outcome adoption and validation stats.                                        |
+| `/advisor-off`            | Disable Advisor tools across sessions by default, or only for this session in session mode. |
 
 In the interactive TUI, `/advisor-manual [focus]` opens a centered overlay with the focus text prefilled, a choice of permitted Git-context level, and live progress in the transcript. Canceling has no side effects.
 
@@ -172,7 +182,7 @@ Contributing or improving a locale: mirror the exact keys from [`locales/en.json
 
 ## Privacy
 
-Advisor requests can include user messages, tool calls, tool results, targeted questions, trusted project and global `AGENTS.md` rules, and repository information. `advisorAgentsMdContext` is on by default and can be disabled in `/advisor-settings`; rules are sent as origin-labelled, capped, redacted, untrusted review guidance only. Untrusted projects withhold both rule files and tell the Advisor that rules were withheld. Repository context is configurable from no access through changed-file summaries to a capped patch; when it is disabled, the Advisor is told so rather than shown an apparently clean tree. Images from disclosed conversation and full-policy tool results can be sent as pixels only to image-capable Advisor models; Scout sees markers, not pixels. Exact tracked and untracked image files can be attached using `includeTrackedFiles` and `includeUntracked` under their existing separate global consent rules. Images are limited to four and 8 MiB total, with a 4 MiB per-image cap; unsupported, missing, or oversized images are reported as withheld, not reviewed. Explicit tracked and untracked file contents require separate global opt-ins and are sent as untrusted data. Secret redaction is off by default; when enabled, credential-shaped values in targeted questions are redacted before the provider request. Tools without an explicit policy use full context. Settings are global, so a project cannot silently change them.
+Advisor requests can include user messages, tool calls, tool results, targeted questions, trusted project and global `AGENTS.md` rules, and repository information. `advisorAgentsMdContext` is on by default and can be disabled in `/advisor-settings`; rules are sent as origin-labelled, capped, redacted, untrusted review guidance only. Untrusted projects withhold both rule files and tell the Advisor that rules were withheld. Repository context is configurable from no access through changed-file summaries to a capped patch; when it is disabled, the Advisor is told so rather than shown an apparently clean tree. Images from disclosed conversation and full-policy tool results can be sent as pixels only to image-capable Advisor models; Scout sees markers, not pixels. Exact tracked and untracked image files can be attached using `includeTrackedFiles` and `includeUntracked` under their existing separate global consent rules. Images are limited to four and 8 MiB total, with a 4 MiB per-image cap; unsupported, missing, or oversized images are reported as withheld, not reviewed. Explicit tracked and untracked file contents require separate global opt-ins and are sent as untrusted data. By default, the Executor may attach tracked files only after the Advisor names them; set **Tracked file handoff** in `/advisor-settings` (or `"advisorTrackedFileHandoff": "executor"`) to let it attach them on any consultation. Secret redaction is off by default; when enabled, credential-shaped values in targeted questions are redacted before the provider request. Individual text inputs over 65,536 UTF-16 code units are omitted rather than scanned or truncated, and ambiguous secret blocks can cause additional text to be omitted. Tools without an explicit policy use full context. Settings are global, so a project cannot silently change them.
 
 When Scout is enabled, the Executor model provider also receives bounded Advisor-eligible conversation history. Pi's `buildContextEntries()` projection is used when available. OMP-compatible session managers without that API are supported through the active branch, with the latest reset boundary and compaction's retained range applied before history or images are disclosed; cleared and compacted-out entries are not forwarded. Read [Privacy and data handling](https://github.com/philipbrembeck/pi-advisor/blob/main/docs/privacy.md) before using pi-advisor with sensitive work.
 

@@ -1,14 +1,12 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { isMarkedSubagent } from "../child-session.ts";
+import { clearSessionActivationOverrides } from "../config/session-overrides.ts";
 import {
+  advisorActivationRef,
   advisorToolsEnabledRef,
   alwaysOnRef,
-  executorRef,
-  getPersistedModelRefs,
-  setExecutorRef,
 } from "../config/state.ts";
-import { loadConfig, saveConfig } from "../config/storage.ts";
+import { loadConfig } from "../config/storage.ts";
 import { t } from "../i18n.ts";
 import { setAdvisorToolsActive } from "./advisor-tools.ts";
 import { notify } from "./runtime.ts";
@@ -18,20 +16,28 @@ export type ActivateAdvisor = (
   args: string,
   ctx: ExtensionContext,
   announce?: boolean
-) => Promise<void>;
+) => Promise<boolean>;
 
 export const registerCommandLifecycle = (
   runtime: CommandRuntime,
   activateAdvisor: ActivateAdvisor
 ) => {
   runtime.pi.on("session_start", async (_event, ctx) => {
-    runtime.pendingExecutorModelRef = undefined;
+    runtime.noteAdvisorToolsStateChange();
+    runtime.advisorSessionState.sessionToolsEnabled = false;
+    clearSessionActivationOverrides(ctx);
     runtime.resetSameModelNotice();
 
     // A malformed advisor.json or a provider auth failure must not reject a
     // lifecycle handler and break session startup.
     try {
       loadConfig(ctx);
+
+      if (advisorActivationRef === "session") {
+        setAdvisorToolsActive(runtime.pi, false, true);
+
+        return;
+      }
 
       if (!advisorToolsEnabledRef) {
         setAdvisorToolsActive(runtime.pi, false);
@@ -41,8 +47,15 @@ export const registerCommandLifecycle = (
       }
 
       if (alwaysOnRef) {
-        setAdvisorToolsActive(runtime.pi, false);
-        await activateAdvisor("", ctx, false);
+        const { toolAvailabilityRevision } = runtime;
+        const activated = await activateAdvisor("", ctx, false);
+
+        if (
+          !activated &&
+          runtime.toolAvailabilityRevision === toolAvailabilityRevision
+        ) {
+          setAdvisorToolsActive(runtime.pi, false);
+        }
       } else {
         runtime.updateSameModelNotice(ctx);
       }
@@ -57,51 +70,31 @@ export const registerCommandLifecycle = (
     }
   });
 
+  runtime.pi.on("session_tree", (_event, ctx) => {
+    if (advisorActivationRef === "session") {
+      runtime.noteAdvisorToolsStateChange();
+      setAdvisorToolsActive(
+        runtime.pi,
+        runtime.advisorSessionState.sessionToolsEnabled,
+        true
+      );
+      runtime.updateSameModelNotice(ctx);
+    }
+  });
+
   runtime.pi.on("model_select", (event, ctx) => {
     if (!runtime.suppressModelSelectionSync) {
       runtime.updateSameModelNotice(ctx, event.model);
     }
 
-    // "restore" replays a stored session model and "cycle" changes the active
-    // model without an explicit `/model` choice. Neither should redefine the
-    // configured Executor.
-    if (
-      event.source !== "set" ||
-      runtime.suppressModelSelectionSync ||
-      isMarkedSubagent()
-    ) {
-      return;
-    }
-
-    const selected = `${event.model.provider}/${event.model.id}`;
-
-    if (!getPersistedModelRefs().executor) {
-      return;
-    }
-
-    if (!runtime.flowEnabled()) {
-      // Defer persistence until `/advisor` succeeds. This keeps ordinary model
-      // selection global defaults untouched when the flow is not enabled.
-      runtime.pendingExecutorModelRef = selected;
-
-      return;
-    }
-
-    runtime.pendingExecutorModelRef = undefined;
-
-    if (selected === executorRef) {
-      return;
-    }
-
-    const persisted = getPersistedModelRefs();
-    setExecutorRef(selected);
-    saveConfig(ctx, {
-      persistAdvisor: Boolean(persisted.advisor),
-      persistExecutor: true,
-    });
+    // Model selection changes the active Pi session model only. Persisted
+    // Executor settings are changed explicitly through `/advisor-models`.
   });
 
   runtime.pi.on("session_shutdown", (_event, ctx) => {
+    runtime.noteAdvisorToolsStateChange();
+    clearSessionActivationOverrides(ctx);
+
     if (ctx.hasUI) {
       ctx.ui.setStatus("advisor-usage", undefined);
     }

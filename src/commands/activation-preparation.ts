@@ -1,6 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import { getSessionActivationOverrides } from "../config/session-overrides.ts";
 import {
+  advisorActivationRef,
   advisorEffortRef,
   advisorFallbackModelRef,
   advisorRef,
@@ -25,7 +27,6 @@ import { notify } from "./runtime.ts";
 import type { CommandRuntime } from "./types.ts";
 
 export interface PreparedActivationModels {
-  pendingExecutor?: string;
   pickedModels: boolean;
 }
 
@@ -54,9 +55,27 @@ export const prepareActivationModels = async (
   ctx: ExtensionContext,
   announce: boolean,
   executorOverride: boolean,
-  advisorOverride: boolean
+  advisorOverride: boolean,
+  canContinue: () => boolean
 ): Promise<PreparedActivationModels | undefined> => {
-  const persisted = getPersistedModelRefs();
+  const saved = getPersistedModelRefs();
+
+  const overrides =
+    advisorActivationRef === "session"
+      ? getSessionActivationOverrides(ctx)
+      : undefined;
+
+  const persisted = {
+    advisor:
+      overrides && Object.hasOwn(overrides, "advisor")
+        ? advisorRef || undefined
+        : saved.advisor,
+    executor:
+      overrides && Object.hasOwn(overrides, "executor")
+        ? executorRef || undefined
+        : saved.executor,
+  };
+
   const availableRefs = getAvailableModelRefs(ctx);
   const availableRefSet = availableRefs ? new Set(availableRefs) : undefined;
 
@@ -86,17 +105,14 @@ export const prepareActivationModels = async (
     ctx,
     executorRef,
     advisorRef,
-    runtime.pendingExecutorModelRef,
     persisted,
     executorOverride,
     advisorOverride,
     availableRefSet
   );
 
-  setExecutorRef(plan.pendingExecutor ?? executorRef);
-
   if (!(plan.selectExecutor || plan.selectAdvisor)) {
-    return { pendingExecutor: plan.pendingExecutor, pickedModels: false };
+    return { pickedModels: false };
   }
 
   // Always-on startup cannot open an interactive picker, so it leaves the
@@ -115,19 +131,23 @@ export const prepareActivationModels = async (
   }
 
   const selection = await selectAdvisorModels(ctx, {
+    canContinue,
     advisor: advisorOverride || persisted.advisor ? advisorRef : "",
     advisorEffort: advisorEffortRef,
     advisorFallbackModel: advisorFallbackModelRef,
-    executor:
-      executorOverride || plan.pendingExecutor || persisted.executor
-        ? executorRef
-        : "",
+    executor: executorOverride || persisted.executor ? executorRef : "",
     executorEffort: executorEffortRef,
     selectAdvisor: plan.selectAdvisor,
     selectExecutor: plan.selectExecutor,
+  }).catch((error) => {
+    if (!canContinue()) {
+      return undefined;
+    }
+
+    throw error;
   });
 
-  if (!selection) {
+  if (!selection || !canContinue()) {
     return;
   }
 
@@ -137,5 +157,5 @@ export const prepareActivationModels = async (
   setExecutorRef(selection.executor);
   setExecutorEffortRef(selection.executorEffort);
 
-  return { pendingExecutor: plan.pendingExecutor, pickedModels: true };
+  return { pickedModels: true };
 };

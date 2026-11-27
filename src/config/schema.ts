@@ -20,8 +20,10 @@ import {
   isValidScoutTimeoutMs,
   isValidToolResultMaxBytes,
   isValidToolResultMaxLines,
+  isValidTrackedFileHandoffMode,
 } from "./schema-validators.ts";
 import {
+  advisorActivationRef,
   advisorAgentsMdContextRef,
   advisorAutoLoopGateRef,
   advisorBlockOnBlockedRef,
@@ -66,6 +68,7 @@ import {
   advisorToolResultMaxLinesRef,
   advisorToolsEnabledRef,
   advisorTrackedFileContentRef,
+  advisorTrackedFileHandoffRef,
   advisorUntrackedContentRef,
   alwaysOnRef,
   contextMaxCharsRef,
@@ -75,12 +78,18 @@ import {
   showUsageFooterRef,
   simpleModeRef,
 } from "./state.ts";
-import type { AdvisorConfig, AdvisorConfigValue } from "./types.ts";
+import type {
+  AdvisorActivation,
+  AdvisorConfig,
+  AdvisorConfigValue,
+} from "./types.ts";
 import {
   GATE_FAILURE_MODES,
   JEV_TRANSPORTS,
   MAX_CONTEXT_MAX_CHARS,
+  MAX_JEV_TIMEOUT_MS,
   MAX_SCOUT_TIMEOUT_MS,
+  TRACKED_FILE_HANDOFF_MODES,
 } from "./types.ts";
 
 export {
@@ -120,6 +129,14 @@ export const CONFIG_SCHEMA = {
     current: () => configuredModelRef(advisorRef),
     persisted: true,
     type: "string",
+  },
+  advisorActivation: {
+    accepted: "persistent or session",
+    current: () => advisorActivationRef,
+    persisted: true,
+    type: "enum",
+    validate: (value: unknown): value is AdvisorActivation =>
+      value === "persistent" || value === "session",
   },
   advisorAgentsMdContext: {
     accepted: "true or false",
@@ -273,7 +290,7 @@ export const CONFIG_SCHEMA = {
     validate: isValidJevPricePerMtok,
   },
   advisorJevTimeoutMs: {
-    accepted: "a positive safe integer",
+    accepted: `a positive safe integer no greater than ${MAX_JEV_TIMEOUT_MS} milliseconds`,
     current: () => advisorJevTimeoutMsRef,
     persisted: true,
     type: "number",
@@ -397,6 +414,13 @@ export const CONFIG_SCHEMA = {
     current: () => advisorTrackedFileContentRef,
     persisted: true,
     type: "boolean",
+  },
+  advisorTrackedFileHandoff: {
+    accepted: TRACKED_FILE_HANDOFF_MODES.join(", "),
+    current: () => advisorTrackedFileHandoffRef,
+    persisted: true,
+    type: "enum",
+    validate: isValidTrackedFileHandoffMode,
   },
   advisorUntrackedContent: {
     accepted: "true or false",

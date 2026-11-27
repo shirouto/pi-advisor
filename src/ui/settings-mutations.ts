@@ -41,6 +41,13 @@ const applyModeMutation = (
   value: string
 ): boolean => {
   switch (id) {
+    case "advisorActivation": {
+      settings.advisorActivation =
+        value === "session" ? "session" : "persistent";
+
+      return true;
+    }
+
     case "advisorToolsEnabled": {
       settings.advisorToolsEnabled = value === "On";
 
@@ -148,6 +155,13 @@ const applyCoreMutation = (
     case "gitContext": {
       // SAFETY: value comes from the fixed GitContextLevel options of the settings list.
       settings.gitContext = value as AdvisorSettings["gitContext"];
+
+      return true;
+    }
+
+    case "trackedFileHandoff": {
+      settings.trackedFileHandoff =
+        value === "executor" ? "executor" : "advisor-named";
 
       return true;
     }

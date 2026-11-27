@@ -1,4 +1,5 @@
 import {
+  setAdvisorActivationRef,
   setAdvisorAgentsMdContextRef,
   setAdvisorAutoLoopGateRef,
   setAdvisorBlockOnBlockedRef,
@@ -43,6 +44,7 @@ import {
   setAdvisorToolResultMaxLinesRef,
   setAdvisorToolsEnabledRef,
   setAdvisorTrackedFileContentRef,
+  setAdvisorTrackedFileHandoffRef,
   setAdvisorUntrackedContentRef,
   setAlwaysOnRef,
   setContextMaxCharsRef,
@@ -95,6 +97,7 @@ export const resetDefaults = () => {
   setAdvisorSessionSummaryRef(false);
   setAdvisorLogFeedbackRef(false);
   setSimpleModeRef(false);
+  setAdvisorActivationRef("persistent");
   setAdvisorToolsEnabledRef(true);
   setAlwaysOnRef(false);
   setAdvisorFailureModeRef("block-session");
@@ -122,6 +125,7 @@ export const resetDefaults = () => {
   setAdvisorOutcomeLoggingRef(false);
   setAdvisorUntrackedContentRef(false);
   setAdvisorTrackedFileContentRef(false);
+  setAdvisorTrackedFileHandoffRef("advisor-named");
   setAdvisorScoutEnabledRef(false);
   setAdvisorScoutTimeoutMsRef(DEFAULT_SCOUT_TIMEOUT_MS);
   setShowUsageDetailsRef(true);
@@ -222,6 +226,7 @@ export const applyConfig = (config: AdvisorConfig) => {
   applyOptionalConfig(config, "showUsageDetails", setShowUsageDetailsRef);
   applyOptionalConfig(config, "showUsageFooter", setShowUsageFooterRef);
   applyOptionalConfig(config, "simpleMode", setSimpleModeRef);
+  applyOptionalConfig(config, "advisorActivation", setAdvisorActivationRef);
   applyOptionalConfig(config, "advisorToolsEnabled", setAdvisorToolsEnabledRef);
   applyOptionalConfig(config, "alwaysOn", setAlwaysOnRef);
   applyOptionalConfig(config, "gateFailureMode", setAdvisorFailureModeRef);
@@ -315,6 +320,11 @@ export const applyConfig = (config: AdvisorConfig) => {
     config,
     "advisorTrackedFileContent",
     setAdvisorTrackedFileContentRef
+  );
+  applyOptionalConfig(
+    config,
+    "advisorTrackedFileHandoff",
+    setAdvisorTrackedFileHandoffRef
   );
   applyOptionalConfig(
     config,

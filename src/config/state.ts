@@ -17,9 +17,11 @@ import {
   DEFAULT_SCOUT_TIMEOUT_MS,
 } from "./types.ts";
 import type {
+  AdvisorActivation,
   AdvisorToolPolicies,
   GateFailureMode,
   JevTransport,
+  TrackedFileHandoffMode,
 } from "./types.ts";
 
 // An empty ref means no model has been selected yet.
@@ -47,6 +49,7 @@ export let advisorSessionSummaryRef = false;
 export let advisorLogFeedbackRef = false;
 export let simpleModeRef = false;
 export let advisorToolsEnabledRef = true;
+export let advisorActivationRef: AdvisorActivation = "persistent";
 export let alwaysOnRef = false;
 export let advisorFailureModeRef: GateFailureMode = "block-session";
 export let advisorHerdrIntegrationRef = true;
@@ -83,6 +86,10 @@ export let advisorToolPoliciesRef: AdvisorToolPolicies = {};
 export let advisorOutcomeLoggingRef = false;
 export let advisorUntrackedContentRef = false;
 export let advisorTrackedFileContentRef = false;
+
+export let advisorTrackedFileHandoffRef: TrackedFileHandoffMode =
+  "advisor-named";
+
 export let advisorScoutEnabledRef = false;
 export let advisorScoutTimeoutMsRef = DEFAULT_SCOUT_TIMEOUT_MS;
 export let showUsageDetailsRef = true;
@@ -199,6 +206,10 @@ export const setAdvisorToolsEnabledRef = (enabled: boolean) => {
   advisorToolsEnabledRef = enabled;
 };
 
+export const setAdvisorActivationRef = (activation: AdvisorActivation) => {
+  advisorActivationRef = activation;
+};
+
 export const setAlwaysOnRef = (enabled: boolean) => {
   alwaysOnRef = enabled;
 };
@@ -308,6 +319,12 @@ export const setAdvisorTrackedFileContentRef = (enabled: boolean) => {
   advisorTrackedFileContentRef = enabled;
 };
 
+export const setAdvisorTrackedFileHandoffRef = (
+  mode: TrackedFileHandoffMode
+) => {
+  advisorTrackedFileHandoffRef = mode;
+};
+
 export const setAdvisorScoutEnabledRef = (enabled: boolean) => {
   advisorScoutEnabledRef = enabled;
 };
@@ -329,6 +346,7 @@ export const setShowUsageFooterRef = (enabled: boolean) => {
  * imported mutable bindings, which can be snapshotted by extension loaders.
  */
 export const getAdvisorSettings = () => ({
+  advisorActivation: advisorActivationRef,
   advisorToolsEnabled: advisorToolsEnabledRef,
   agentsMdContext: advisorAgentsMdContextRef,
   alwaysOn: alwaysOnRef,
@@ -377,6 +395,7 @@ export const getAdvisorSettings = () => ({
   toolResultMaxBytes: advisorToolResultMaxBytesRef,
   toolResultMaxLines: advisorToolResultMaxLinesRef,
   trackedFileContent: advisorTrackedFileContentRef,
+  trackedFileHandoff: advisorTrackedFileHandoffRef,
   untrackedContent: advisorUntrackedContentRef,
 });
 
